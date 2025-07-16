@@ -662,16 +662,21 @@ const QAPage = () => {
                 value={selectedDocumentType}
                 onChange={setSelectedDocumentType}
               >
-                {Array.isArray(documentTypes) ? documentTypes.map(type => (
-                  <Option key={type.type} value={type.type}>
-                    <div style={{ display: 'flex', alignItems: 'center', textAlign: 'left' }}>
-                      {getDocumentTypeIcon(type.type)}
-                      <span style={{ marginLeft: '8px' }}>
-                        {getDocumentTypeName(type.type)} ({type.file_count}개 파일)
-                      </span>
-                    </div>
-                  </Option>
-                )) : null}
+                {Array.isArray(documentTypes) ? documentTypes.map(type => {
+                  // documentAgentStatus에서 해당 유형의 파일 개수 가져오기
+                  const fileCount = documentAgentStatus?.type_agents?.[type.value]?.file_count || 0;
+                  
+                  return (
+                    <Option key={type.value} value={type.value}>
+                      <div style={{ display: 'flex', alignItems: 'center', textAlign: 'left' }}>
+                        {getDocumentTypeIcon(type.value)}
+                        <span style={{ marginLeft: '8px' }}>
+                          {getDocumentTypeName(type.value)} ({fileCount}개 파일)
+                        </span>
+                      </div>
+                    </Option>
+                  );
+                }) : null}
               </Select>
             </div>
           )}

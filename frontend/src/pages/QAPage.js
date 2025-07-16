@@ -363,43 +363,51 @@ const QAPage = () => {
         {/* 대화 내용 */}
         <Card title="대화 내용">
           <div style={{ 
-            minHeight: '400px',
-            maxHeight: '500px',
-            overflowY: 'auto',
-            padding: '10px'
+            display: 'flex',
+            flexDirection: 'column',
+            height: '600px'
           }}>
-            {messages.length === 0 ? (
-              <div style={{ 
-                textAlign: 'center', 
-                color: '#8c8c8c',
-                marginTop: '50px'
-              }}>
-                <RobotOutlined style={{ fontSize: '48px', marginBottom: '16px' }} />
-                <Title level={4} type="secondary">질문을 입력해주세요</Title>
-                <Text type="secondary">
-                  기본 모드, 멀티 에이전트 모드, 문서별 에이전트 모드 중 선택하여 질문하세요
-                </Text>
-              </div>
-            ) : (
-              messages.map((message, index) => renderMessage(message, index))
-            )}
-            
-            {isLoading && (
-              <div style={{ 
-                display: 'flex', 
-                justifyContent: 'center', 
-                padding: '20px' 
-              }}>
-                <Spin size="large" />
-              </div>
-            )}
-            
-            <div ref={messagesEndRef} />
-          </div>
-        </Card>
+            {/* 메시지 영역 */}
+            <div style={{ 
+              flex: 1,
+              overflowY: 'auto',
+              padding: '10px',
+              marginBottom: '16px'
+            }}>
+              {messages.length === 0 ? (
+                <div style={{ 
+                  textAlign: 'center', 
+                  color: '#8c8c8c',
+                  marginTop: '50px'
+                }}>
+                  <RobotOutlined style={{ fontSize: '48px', marginBottom: '16px' }} />
+                  <Title level={4} type="secondary">질문을 입력해주세요</Title>
+                  <Text type="secondary">
+                    기본 모드, 멀티 에이전트 모드, 문서별 에이전트 모드 중 선택하여 질문하세요
+                  </Text>
+                </div>
+              ) : (
+                messages.map((message, index) => renderMessage(message, index))
+              )}
+              
+              {isLoading && (
+                <div style={{ 
+                  display: 'flex', 
+                  justifyContent: 'center', 
+                  padding: '20px' 
+                }}>
+                  <Spin size="large" />
+                </div>
+              )}
+              
+              <div ref={messagesEndRef} />
+            </div>
 
-        {/* 질문 입력 */}
-        <Card title="질문 입력">
+            {/* 입력 영역 - 하단 고정 */}
+            <div style={{
+              borderTop: '1px solid #f0f0f0',
+              paddingTop: '16px'
+            }}>
           {/* 모드 선택 */}
           <div style={{ 
             marginBottom: '12px',
@@ -732,6 +740,8 @@ const QAPage = () => {
               </Button>
             </Space.Compact>
           )}
+            </div>
+          </div>
         </Card>
       </Space>
 

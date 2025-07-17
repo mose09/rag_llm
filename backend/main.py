@@ -55,6 +55,7 @@ image_processing_service = ImageProcessingService()
 # 요청 모델 정의
 class QARequest(BaseModel):
     question: str
+    model_id: Optional[str] = "local_ollama"
     
 class FileChunksRequest(BaseModel):
     filename: str
@@ -148,6 +149,34 @@ async def get_document_types():
         return {"document_types": document_types}
     except Exception as e:
         logger.error(f"문서 유형 조회 오류: {str(e)}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+# LLM 모델 목록 조회 엔드포인트
+@api_router.get("/llm-models")
+async def get_llm_models():
+    """사용 가능한 LLM 모델 목록 반환"""
+    try:
+        models = [
+            {
+                "id": "local_ollama",
+                "name": "로컬 Ollama",
+                "model": settings.llm_model,
+                "type": "local",
+                "description": "내부망 로컬 Ollama 서버",
+                "base_url": settings.ollama_base_url
+            },
+            {
+                "id": "external_gemini",
+                "name": "Google Gemini",
+                "model": settings.external_llm_model,
+                "type": "external",
+                "description": "외부 Google Gemini API",
+                "api_url": settings.external_llm_api_url
+            }
+        ]
+        return {"llm_models": models}
+    except Exception as e:
+        logger.error(f"LLM 모델 목록 조회 오류: {str(e)}")
         raise HTTPException(status_code=500, detail=str(e))
 
 # 임베딩 전략 조회 엔드포인트
@@ -246,10 +275,19 @@ async def qa_get(question: str = Query(...)):
 # 질의응답 엔드포인트 (POST)
 @api_router.post("/qa")
 async def qa_post(request: QARequest):
-    """질의응답 처리 (POST 방식)"""
+    """질의응답 처리 (POST 방식, 모델 선택 가능)"""
     try:
-        result = await qa_service.process_question(request.question)
-        return result
+        model_id = request.model_id or "local_ollama"
+        result = await qa_service.process_question(request.question, model_id)
+        return {
+            "success": True,
+            "answer": result["answer"],
+            "source_documents": result["source_documents"],
+            "chunk_ids": result["chunk_ids"],
+            "context_length": result["context_length"],
+            "total_results": result["total_results"],
+            "model_used": result["model_used"]
+        }
     except Exception as e:
         logger.error(f"질의응답 오류: {str(e)}")
         raise HTTPException(status_code=500, detail=str(e))

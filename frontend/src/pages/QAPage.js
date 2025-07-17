@@ -27,6 +27,8 @@ const QAPage = () => {
   const [documentTypes, setDocumentTypes] = useState([]);
   const [documentAgentStatus, setDocumentAgentStatus] = useState({});
   const [isMobile, setIsMobile] = useState(false);
+  const [selectedLLMModel, setSelectedLLMModel] = useState("local_ollama");
+  const [availableLLMModels, setAvailableLLMModels] = useState([]);
   const messagesEndRef = useRef(null);
 
   const scrollToBottom = () => {
@@ -52,22 +54,25 @@ const QAPage = () => {
   useEffect(() => {
     const fetchInitialData = async () => {
       try {
-        const [filesResponse, typesResponse, agentStatusResponse] = await Promise.all([
+        const [filesResponse, typesResponse, agentStatusResponse, llmModelsResponse] = await Promise.all([
           axios.get('/api/files'),
           axios.get('/api/document-types'),
-          axios.get('/api/document-agents/status')
+          axios.get('/api/document-agents/status'),
+          axios.get('/api/llm-models')
         ]);
         
         // 데이터 구조 확인 및 안전한 설정
         setAvailableDocuments(Array.isArray(filesResponse.data) ? filesResponse.data : filesResponse.data.files || []);
         setDocumentTypes(Array.isArray(typesResponse.data) ? typesResponse.data : typesResponse.data.document_types || []);
         setDocumentAgentStatus(agentStatusResponse.data || {});
+        setAvailableLLMModels(Array.isArray(llmModelsResponse.data) ? llmModelsResponse.data : llmModelsResponse.data.llm_models || []);
       } catch (error) {
         console.error('Error fetching initial data:', error);
         // 오류 발생시 기본값 설정
         setAvailableDocuments([]);
         setDocumentTypes([]);
         setDocumentAgentStatus({});
+        setAvailableLLMModels([]);
       }
     };
 
@@ -96,26 +101,28 @@ const QAPage = () => {
 
     try {
       let endpoint = '/api/qa';
-      let payload = { question: inputValue };
+      let payload = { question: inputValue, model_id: selectedLLMModel };
 
       if (typeAgentMode) {
         endpoint = '/api/qa/type-agent/' + (selectedDocumentType || 'auto');
-        payload = { question: inputValue };
+        payload = { question: inputValue, model_id: selectedLLMModel };
       } else if (documentAgentMode) {
         endpoint = '/api/qa/document-agent';
         payload = { 
           question: inputValue,
-          filename: selectedDocument || null
+          filename: selectedDocument || null,
+          model_id: selectedLLMModel
         };
       } else if (hybridMode) {
         endpoint = '/api/qa/hybrid';
         payload = { 
           question: inputValue,
-          filename: selectedDocument || null
+          filename: selectedDocument || null,
+          model_id: selectedLLMModel
         };
       } else if (multiAgentMode) {
         endpoint = '/api/qa/multi-agent';
-        payload = { question: inputValue };
+        payload = { question: inputValue, model_id: selectedLLMModel };
       }
 
       const response = await axios.post(endpoint, payload);
@@ -507,6 +514,26 @@ const QAPage = () => {
                    documentAgentMode ? '문서별 전문 분석' : 
                    multiAgentMode ? '고급 분석 활성화' : '기본 모드'}
                 </Text>
+                
+                {/* LLM 모델 선택 */}
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '8px' }}>
+                  <Space>
+                    <RobotOutlined style={{ color: '#722ed1' }} />
+                    <Text strong style={{ fontSize: '14px' }}>LLM 모델</Text>
+                  </Space>
+                  <Select
+                    value={selectedLLMModel}
+                    onChange={setSelectedLLMModel}
+                    size="small"
+                    style={{ width: '120px' }}
+                  >
+                    {availableLLMModels.map(model => (
+                      <Option key={model.id} value={model.id}>
+                        {model.name}
+                      </Option>
+                    ))}
+                  </Select>
+                </div>
               </div>
             ) : (
               <div>
@@ -594,12 +621,32 @@ const QAPage = () => {
                   </Space>
                 </div>
                 
-                <Text type="secondary" style={{ fontSize: '12px' }}>
-                  {hybridMode ? '문서별 전문 분석 + 멀티 에이전트 검증' :
-                   typeAgentMode ? '문서 유형별 전문 에이전트' :
-                   documentAgentMode ? '문서별 전문 분석' : 
-                   multiAgentMode ? '고급 분석 활성화' : '기본 모드'}
-                </Text>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '8px' }}>
+                  <Text type="secondary" style={{ fontSize: '12px' }}>
+                    {hybridMode ? '문서별 전문 분석 + 멀티 에이전트 검증' :
+                     typeAgentMode ? '문서 유형별 전문 에이전트' :
+                     documentAgentMode ? '문서별 전문 분석' : 
+                     multiAgentMode ? '고급 분석 활성화' : '기본 모드'}
+                  </Text>
+                  
+                  {/* LLM 모델 선택 */}
+                  <Space>
+                    <RobotOutlined style={{ color: '#722ed1' }} />
+                    <Text strong style={{ fontSize: '12px' }}>LLM 모델:</Text>
+                    <Select
+                      value={selectedLLMModel}
+                      onChange={setSelectedLLMModel}
+                      size="small"
+                      style={{ width: '140px' }}
+                    >
+                      {availableLLMModels.map(model => (
+                        <Option key={model.id} value={model.id}>
+                          {model.name}
+                        </Option>
+                      ))}
+                    </Select>
+                  </Space>
+                </div>
               </div>
             )}
           </div>

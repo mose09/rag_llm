@@ -10,6 +10,7 @@ from datetime import datetime
 from .file_upload_service import FileUploadService
 from .multi_agent_service import MultiAgentQAService
 from .document_agent_manager import DocumentAgentManager
+from .external_llm_service import ExternalLLMService
 
 logger = logging.getLogger(__name__)
 
@@ -19,6 +20,7 @@ class QAService:
         self._file_upload_service = None
         self._multi_agent_service = None
         self._document_agent_manager = None
+        self._external_llm_service = None
         self.vector_index_dir = Path("vector_index")
         
         # Ollama 설정
@@ -68,6 +70,13 @@ class QAService:
         if self._document_agent_manager is None:
             self._document_agent_manager = DocumentAgentManager()
         return self._document_agent_manager
+    
+    @property
+    def external_llm_service(self):
+        """지연 초기화된 ExternalLLMService"""
+        if self._external_llm_service is None:
+            self._external_llm_service = ExternalLLMService()
+        return self._external_llm_service
         
     async def _check_ollama_health(self) -> bool:
         """Ollama 서버 헬스체크"""
@@ -93,10 +102,10 @@ class QAService:
                 # 초기화 실패 시에도 마킹하여 무한 재시도 방지
                 self._document_agents_initialized = True
         
-    async def process_question(self, question: str) -> Dict[str, Any]:
-        """질의응답 처리"""
+    async def process_question(self, question: str, model_id: str = "local_ollama") -> Dict[str, Any]:
+        """질의응답 처리 (모델 선택 가능)"""
         try:
-            logger.info(f"질의응답 처리 시작: {question[:50]}...")
+            logger.info(f"질의응답 처리 시작: {question[:50]}... (모델: {model_id})")
             
             # 1. 요구사항 ID 직접 검색
             requirement_results = await self._search_by_requirement_id(question)
@@ -116,8 +125,8 @@ class QAService:
             # 5. 컨텍스트 구성
             context = self._build_context(all_results)
             
-            # 6. LLM 질의응답
-            answer = await self._query_llm(question, context)
+            # 6. LLM 질의응답 (선택된 모델 사용)
+            answer = await self._query_llm(question, context, model_id)
             
             # 7. 소스 문서 정리
             source_documents = self._prepare_source_documents(all_results)
@@ -130,10 +139,11 @@ class QAService:
                 "source_documents": source_documents,
                 "chunk_ids": chunk_ids,
                 "context_length": len(context),
-                "total_results": len(all_results)
+                "total_results": len(all_results),
+                "model_used": model_id
             }
             
-            logger.info(f"질의응답 처리 완료: {len(all_results)}개 결과")
+            logger.info(f"질의응답 처리 완료: {len(all_results)}개 결과 (모델: {model_id})")
             return result
             
         except Exception as e:
@@ -143,7 +153,8 @@ class QAService:
                 "source_documents": [],
                 "chunk_ids": [],
                 "context_length": 0,
-                "total_results": 0
+                "total_results": 0,
+                "model_used": model_id
             }
     
     async def process_question_multi_agent(self, question: str) -> Dict[str, Any]:
@@ -365,8 +376,8 @@ class QAService:
             logger.error(f"컨텍스트 구성 오류: {str(e)}")
             return ""
     
-    async def _query_llm(self, question: str, context: str) -> str:
-        """LLM 질의응답"""
+    async def _query_llm(self, question: str, context: str, model_id: str = "local_ollama") -> str:
+        """LLM 질의응답 (모델 선택 가능)"""
         prompt = f"""다음 문서들을 참고하여 질문에 답변해주세요.
 
 문서 내용:
@@ -393,49 +404,60 @@ class QAService:
 
 답변:"""
 
-        # 서버 헬스체크
-        if not await self._check_ollama_health():
-            logger.error("Ollama 서버가 응답하지 않습니다.")
-            return "죄송합니다. 현재 AI 서버가 응답하지 않습니다. 잠시 후 다시 시도해주세요."
-            
-        for attempt in range(self.max_retries):
-            try:
-                response = requests.post(
-                    f"{self.ollama_base_url}/api/generate",
-                    json={
-                        "model": self.llm_model,
-                        "prompt": prompt,
-                        "stream": False,
-                        "options": {
-                            "temperature": 0.7,
-                            "top_p": 0.9,
-                            "max_tokens": 1000
-                        }
-                    },
-                    timeout=180  # 3분 타임아웃
-                )
+        # 외부 LLM 모델 선택
+        if model_id == "external_gemini":
+            if self.external_llm_service.is_available():
+                logger.info("외부 Gemini LLM 사용")
+                return await self.external_llm_service.generate_response(prompt)
+            else:
+                logger.warning("외부 LLM 서비스를 사용할 수 없어 로컬 Ollama로 폴백")
+                model_id = "local_ollama"
+        
+        # 로컬 Ollama 모델 사용
+        if model_id == "local_ollama":
+            # 서버 헬스체크
+            if not await self._check_ollama_health():
+                logger.error("Ollama 서버가 응답하지 않습니다.")
+                return "죄송합니다. 현재 AI 서버가 응답하지 않습니다. 잠시 후 다시 시도해주세요."
                 
-                if response.status_code == 200:
-                    result = response.json()
-                    answer = result.get("response", "").strip()
+            for attempt in range(self.max_retries):
+                try:
+                    response = requests.post(
+                        f"{self.ollama_base_url}/api/generate",
+                        json={
+                            "model": self.llm_model,
+                            "prompt": prompt,
+                            "stream": False,
+                            "options": {
+                                "temperature": 0.7,
+                                "top_p": 0.9,
+                                "max_tokens": 1000
+                            }
+                        },
+                        timeout=180  # 3분 타임아웃
+                    )
                     
-                    if answer:
-                        logger.info(f"LLM 응답 성공 (시도 {attempt + 1})")
-                        return answer
+                    if response.status_code == 200:
+                        result = response.json()
+                        answer = result.get("response", "").strip()
+                        
+                        if answer:
+                            logger.info(f"로컬 LLM 응답 성공 (시도 {attempt + 1})")
+                            return answer
+                        else:
+                            logger.warning(f"로컬 LLM 응답이 비어있음 (시도 {attempt + 1})")
+                    
                     else:
-                        logger.warning(f"LLM 응답이 비어있음 (시도 {attempt + 1})")
+                        logger.error(f"로컬 LLM API 오류 (시도 {attempt + 1}): {response.status_code}")
+                    
+                except requests.exceptions.Timeout:
+                    logger.error(f"로컬 LLM API 타임아웃 (시도 {attempt + 1})")
+                except Exception as e:
+                    logger.error(f"로컬 LLM 질의 오류 (시도 {attempt + 1}): {str(e)}")
                 
-                else:
-                    logger.error(f"LLM API 오류 (시도 {attempt + 1}): {response.status_code}")
-                
-            except requests.exceptions.Timeout:
-                logger.error(f"LLM API 타임아웃 (시도 {attempt + 1})")
-            except Exception as e:
-                logger.error(f"LLM 질의 오류 (시도 {attempt + 1}): {str(e)}")
-            
-            # 재시도 전 대기
-            if attempt < self.max_retries - 1:
-                await asyncio.sleep(self.retry_delay * (attempt + 1))
+                # 재시도 전 대기
+                if attempt < self.max_retries - 1:
+                    await asyncio.sleep(self.retry_delay * (attempt + 1))
         
         # 모든 시도 실패
         return "죄송합니다. 현재 AI 모델에 연결할 수 없습니다. 나중에 다시 시도해주세요."

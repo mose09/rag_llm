@@ -282,7 +282,7 @@ async def qa_specific_document_agent_post(document_name: str, request: QARequest
 async def get_document_agents_status():
     """문서별 에이전트 상태 조회"""
     try:
-        result = qa_service.get_document_agent_status()
+        result = await qa_service.get_document_agent_status()
         return result
     except Exception as e:
         logger.error(f"문서별 에이전트 상태 조회 오류: {str(e)}")

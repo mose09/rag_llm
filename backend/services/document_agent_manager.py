@@ -378,25 +378,25 @@ class DocumentAgent:
                         return answer
                 else:
                     logger.warning(f"LLM 호출 실패 (시도 {attempt + 1}): {response.status_code}")
-                    
+                
             except requests.exceptions.Timeout:
                 logger.warning(f"LLM 호출 타임아웃 (시도 {attempt + 1})")
                 if attempt < max_retries - 1:
                     await asyncio.sleep(retry_delay)
                     retry_delay *= 2  # 지수 백오프
-                    
+                
             except requests.exceptions.ConnectionError:
                 logger.warning(f"LLM 서버 연결 실패 (시도 {attempt + 1})")
                 if attempt < max_retries - 1:
                     await asyncio.sleep(retry_delay)
                     retry_delay *= 2
-                    
+                
             except Exception as e:
                 logger.error(f"LLM 호출 오류 (시도 {attempt + 1}): {str(e)}")
                 if attempt < max_retries - 1:
                     await asyncio.sleep(retry_delay)
                     retry_delay *= 2
-                    
+        
         logger.error(f"LLM 호출 최대 재시도 횟수 초과 ({max_retries}회)")
         return f"LLM 호출 중 오류 발생: 최대 재시도 횟수 초과"
 
@@ -441,9 +441,9 @@ class DocumentAgentManager:
                 filename = file_info["filename"]
                 document_type = file_info.get("document_type", DocumentType.GENERAL.value)
                 self.document_files[filename] = document_type
-                
+            
                 logger.info(f"📄 파일 매핑: {filename} -> {document_type}")
-                
+            
         except Exception as e:
             logger.error(f"❌ 문서 유형 매핑 구성 오류: {str(e)}")
     
@@ -455,7 +455,7 @@ class DocumentAgentManager:
             
             if not upload_dir.exists():
                 return files
-                
+            
             for file_path in upload_dir.glob("*.pdf"):
                 try:
                     stat = file_path.stat()
@@ -465,15 +465,15 @@ class DocumentAgentManager:
                     if metadata_file.exists():
                         with open(metadata_file, 'r', encoding='utf-8') as f:
                             metadata = json.load(f)
-                        
-                        file_info = {
-                            "filename": file_path.name,
-                            "document_type": metadata.get("document_type", DocumentType.GENERAL.value),
-                            "size": stat.st_size,
-                            "upload_date": datetime.fromtimestamp(stat.st_mtime).strftime('%Y-%m-%d %H:%M:%S'),
-                            "chunk_count": metadata.get("chunks_count", 0)
-                        }
-                        files.append(file_info)
+                    
+                    file_info = {
+                        "filename": file_path.name,
+                        "document_type": metadata.get("document_type", DocumentType.GENERAL.value),
+                        "size": stat.st_size,
+                        "upload_date": datetime.fromtimestamp(stat.st_mtime).strftime('%Y-%m-%d %H:%M:%S'),
+                        "chunk_count": metadata.get("chunks_count", 0)
+                    }
+                    files.append(file_info)
                 except Exception as e:
                     logger.warning(f"파일 정보 조회 오류 ({file_path.name}): {str(e)}")
                     continue
@@ -518,7 +518,7 @@ class DocumentAgentManager:
             result["available_documents"] = [f for f, t in self.document_files.items() if t == document_type]
             
             return result
-            
+                
         except Exception as e:
             logger.error(f"질문 라우팅 오류: {str(e)}")
             return {

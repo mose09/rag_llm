@@ -602,9 +602,11 @@ class QAService:
                 }
             }
     
-    def get_document_agent_status(self) -> Dict[str, Any]:
+    async def get_document_agent_status(self) -> Dict[str, Any]:
         """문서별 에이전트 상태 조회"""
         try:
+            # 문서 에이전트 초기화 (지연 초기화)
+            await self._initialize_document_agents()
             return self.document_agent_manager.get_agent_status()
         except Exception as e:
             logger.error(f"❌ 문서별 에이전트 상태 조회 오류: {str(e)}")

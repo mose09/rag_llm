@@ -29,10 +29,15 @@ class Settings:
         except json.JSONDecodeError:
             self.cors_origins = ["http://localhost:3000"]
         
-        # Ollama 설정
+        # LLM 설정
         self.ollama_base_url = os.getenv("OLLAMA_BASE_URL", "http://10.250.141.23:11434")
         self.llm_model = os.getenv("LLM_MODEL", "orieg/gemma3-tools:27b")
         self.embedding_model = os.getenv("EMBEDDING_MODEL", "hf.co/Qwen/Qwen3-Embedding-8B-GGUF:Q4_K_M")
+        
+        # 외부 LLM API 설정
+        self.external_llm_api_key = os.getenv("EXTERNAL_LLM_API_KEY", "AIzaSyCR0AdtjavIqKNlPXhNx4kPruzgHAfmlJs")
+        self.external_llm_api_url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent"
+        self.external_llm_model = "gemini-2.0-flash"
         
         # 성능 설정
         self.max_retries = int(os.getenv("MAX_RETRIES", "3"))

@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import List, Dict, Any, Optional, Tuple, TypedDict
 import logging
 from datetime import datetime
+from concurrent.futures import ThreadPoolExecutor
 
 from langchain.schema import Document
 from langchain.prompts import PromptTemplate
@@ -13,6 +14,7 @@ from langchain.schema.runnable import RunnablePassthrough
 
 from .file_upload_service import FileUploadService
 from .image_processing_service import ImageProcessingService
+from .external_llm_service import ExternalLLMService
 from config.settings import settings
 
 logger = logging.getLogger(__name__)
@@ -38,6 +40,7 @@ class MultiAgentQAService:
     def __init__(self):
         self.file_upload_service = FileUploadService()
         self.image_processing_service = ImageProcessingService()
+        self._external_llm_service = None
         self.vector_index_dir = settings.vector_index_dir
         
         # Ollama 설정
@@ -51,6 +54,12 @@ class MultiAgentQAService:
         # 컨텍스트 길이 제한
         self.max_context_length = settings.max_context_length
         
+        # 성능 최적화 설정
+        self.enable_parallel_processing = True
+        self.enable_caching = True
+        self.max_concurrent_llm_calls = 3
+        self.cache_timeout = 300  # 5분
+        
         # 요구사항 패턴
         self.requirement_patterns = [
             r'[A-Z]{3}-\d{3}',  # ECR-001, SFR-051, DAR-010 등
@@ -61,7 +70,7 @@ class MultiAgentQAService:
         self.korean_pattern = r'[가-힣]+'
         self.english_pattern = r'[a-zA-Z]+'
         
-        # 에이전트 실행 순서 정의
+        # 에이전트 실행 순서 정의 (병렬 처리 가능한 그룹으로 분리)
         self.agent_pipeline = [
             self._document_analysis_agent,
             self._search_agent,
@@ -70,11 +79,69 @@ class MultiAgentQAService:
             self._validation_agent,
             self._coordinator_agent
         ]
+        
+        # 병렬 처리 가능한 에이전트 그룹
+        self.parallel_agent_groups = [
+            [self._document_analysis_agent],  # 순차 처리 (의존성)
+            [self._search_agent],  # 순차 처리 (의존성)
+            [self._reasoning_agent, self._answer_generation_agent],  # 병렬 처리 가능
+            [self._validation_agent],  # 순차 처리 (의존성)
+            [self._coordinator_agent]  # 순차 처리 (의존성)
+        ]
+        
+        # 캐시 저장소
+        self._cache = {}
+        self._cache_timestamps = {}
     
-    async def process_question(self, question: str) -> Dict[str, Any]:
-        """멀티 에이전트 질의응답 처리"""
+    @property
+    def external_llm_service(self):
+        """지연 초기화된 ExternalLLMService"""
+        if self._external_llm_service is None:
+            self._external_llm_service = ExternalLLMService()
+        return self._external_llm_service
+    
+    def _get_cache_key(self, key: str) -> str:
+        """캐시 키 생성"""
+        return f"multi_agent_{key}"
+    
+    def _get_from_cache(self, key: str) -> Optional[Any]:
+        """캐시에서 데이터 조회"""
+        if not self.enable_caching:
+            return None
+        
+        cache_key = self._get_cache_key(key)
+        if cache_key in self._cache:
+            timestamp = self._cache_timestamps.get(cache_key, 0)
+            if datetime.now().timestamp() - timestamp < self.cache_timeout:
+                logger.info(f"캐시 히트: {key}")
+                return self._cache[cache_key]
+            else:
+                # 캐시 만료
+                del self._cache[cache_key]
+                del self._cache_timestamps[cache_key]
+        return None
+    
+    def _set_cache(self, key: str, value: Any):
+        """캐시에 데이터 저장"""
+        if not self.enable_caching:
+            return
+        
+        cache_key = self._get_cache_key(key)
+        self._cache[cache_key] = value
+        self._cache_timestamps[cache_key] = datetime.now().timestamp()
+        logger.info(f"캐시 저장: {key}")
+    
+    async def process_question(self, question: str, model_id: str = "local_ollama") -> Dict[str, Any]:
+        """멀티 에이전트 질의응답 처리 (최적화 버전)"""
         try:
-            logger.info(f"🤖 멀티 에이전트 질의응답 처리 시작: {question[:50]}...")
+            logger.info(f"🤖 멀티 에이전트 질의응답 처리 시작: {question[:50]}... (모델: {model_id})")
+            
+            # 캐시 확인
+            cache_key = f"question_{hash(question)}_{model_id}"
+            cached_result = self._get_from_cache(cache_key)
+            if cached_result:
+                logger.info("캐시된 결과 사용")
+                return cached_result
             
             # 초기 상태 설정
             initial_state = AgentState(
@@ -86,7 +153,7 @@ class MultiAgentQAService:
                 draft_answer="",
                 validation_results={},
                 final_answer="",
-                metadata={"start_time": datetime.now().isoformat()},
+                metadata={"start_time": datetime.now().isoformat(), "model_id": model_id},
                 current_step="document_analysis",
                 confidence_score=0.0,
                 processing_time=0.0,
@@ -94,12 +161,29 @@ class MultiAgentQAService:
                 improvement_suggestions=[]
             )
             
-            # 에이전트 파이프라인 실행
+            # 에이전트 파이프라인 실행 (병렬 처리 적용)
             start_time = datetime.now()
             current_state = initial_state
             
-            for agent in self.agent_pipeline:
-                current_state = await agent(current_state)
+            if self.enable_parallel_processing:
+                # 병렬 처리 가능한 그룹별로 실행
+                for group in self.parallel_agent_groups:
+                    if len(group) == 1:
+                        # 단일 에이전트는 순차 처리
+                        current_state = await group[0](current_state)
+                    else:
+                        # 여러 에이전트는 병렬 처리
+                        tasks = [agent(current_state) for agent in group]
+                        results = await asyncio.gather(*tasks, return_exceptions=True)
+                        
+                        # 결과 병합
+                        for result in results:
+                            if isinstance(result, dict) and not isinstance(result, Exception):
+                                current_state.update(result)
+            else:
+                # 기존 순차 처리
+                for agent in self.agent_pipeline:
+                    current_state = await agent(current_state)
             
             processing_time = (datetime.now() - start_time).total_seconds()
             result = current_state
@@ -124,6 +208,9 @@ class MultiAgentQAService:
                 "improvement_suggestions": result["improvement_suggestions"],
                 "metadata": result["metadata"]
             }
+            
+            # 결과 캐시 저장
+            self._set_cache(cache_key, final_result)
             
             logger.info(f"✅ 멀티 에이전트 질의응답 처리 완료 (소요시간: {processing_time:.2f}초)")
             return final_result
@@ -241,14 +328,16 @@ class MultiAgentQAService:
             question = state["question"]
             context_docs = state["context_documents"]
             
+            model_id = state["metadata"].get("model_id", "local_ollama")
+            
             # 논리적 추론
-            logical_reasoning = await self._perform_logical_reasoning(question, context_docs)
+            logical_reasoning = await self._perform_logical_reasoning(question, context_docs, model_id)
             
             # 인과관계 분석
-            causal_analysis = await self._perform_causal_analysis(question, context_docs)
+            causal_analysis = await self._perform_causal_analysis(question, context_docs, model_id)
             
             # 패턴 인식
-            pattern_recognition = await self._perform_pattern_recognition(question, context_docs)
+            pattern_recognition = await self._perform_pattern_recognition(question, context_docs, model_id)
             
             reasoning_results = {
                 "logical_reasoning": logical_reasoning,
@@ -575,7 +664,7 @@ class MultiAgentQAService:
         
         return score
     
-    async def _perform_logical_reasoning(self, question: str, context_docs: List[Document]) -> Dict[str, Any]:
+    async def _perform_logical_reasoning(self, question: str, context_docs: List[Document], model_id: str = "local_ollama") -> Dict[str, Any]:
         """논리적 추론 수행"""
         try:
             # 논리적 추론 로직
@@ -588,14 +677,14 @@ class MultiAgentQAService:
             - 결론 도출
             """
             
-            response = await self._call_llm(reasoning_prompt)
+            response = await self._call_llm(reasoning_prompt, model_id)
             return {"reasoning": response, "confidence": 0.8}
             
         except Exception as e:
             logger.error(f"논리적 추론 오류: {str(e)}")
             return {"reasoning": "", "confidence": 0.0}
     
-    async def _perform_causal_analysis(self, question: str, context_docs: List[Document]) -> Dict[str, Any]:
+    async def _perform_causal_analysis(self, question: str, context_docs: List[Document], model_id: str = "local_ollama") -> Dict[str, Any]:
         """인과관계 분석 수행"""
         try:
             # 인과관계 분석 로직
@@ -608,14 +697,14 @@ class MultiAgentQAService:
             - 인과관계 연결
             """
             
-            response = await self._call_llm(causal_prompt)
+            response = await self._call_llm(causal_prompt, model_id)
             return {"analysis": response, "confidence": 0.7}
             
         except Exception as e:
             logger.error(f"인과관계 분석 오류: {str(e)}")
             return {"analysis": "", "confidence": 0.0}
     
-    async def _perform_pattern_recognition(self, question: str, context_docs: List[Document]) -> Dict[str, Any]:
+    async def _perform_pattern_recognition(self, question: str, context_docs: List[Document], model_id: str = "local_ollama") -> Dict[str, Any]:
         """패턴 인식 수행"""
         try:
             # 패턴 인식 로직
@@ -628,7 +717,7 @@ class MultiAgentQAService:
             - 규칙성 발견
             """
             
-            response = await self._call_llm(pattern_prompt)
+            response = await self._call_llm(pattern_prompt, model_id)
             return {"patterns": response, "confidence": 0.6}
             
         except Exception as e:
@@ -873,55 +962,74 @@ class MultiAgentQAService:
             logger.error(f"개선 제안 생성 오류: {str(e)}")
             return []
     
-    async def _call_llm(self, prompt: str) -> str:
-        """LLM 호출 (재시도 로직 포함)"""
-        max_retries = 3
-        retry_delay = 2.0
+    async def _call_llm(self, prompt: str, model_id: str = "local_ollama") -> str:
+        """LLM 호출 (최적화 버전 - 모델 선택 가능)"""
+        # 캐시 확인
+        cache_key = f"llm_{hash(prompt)}_{model_id}"
+        cached_result = self._get_from_cache(cache_key)
+        if cached_result:
+            return cached_result
         
-        for attempt in range(max_retries):
-            try:
-                response = requests.post(
-                    f"{self.ollama_base_url}/api/generate",
-                    json={
-                        "model": self.llm_model,
-                        "prompt": prompt,
-                        "stream": False,
-                        "options": {
-                            "temperature": 0.7,
-                            "top_p": 0.9
-                        }
-                    },
-                    timeout=180  # 3분 타임아웃
-                )
-                
-                if response.status_code == 200:
-                    result = response.json()
-                    answer = result.get("response", "").strip()
-                    if answer:
-                        logger.info(f"LLM 호출 성공 (시도 {attempt + 1})")
-                        return answer
-                else:
-                    logger.warning(f"LLM 호출 실패 (시도 {attempt + 1}): {response.status_code}")
+        # 외부 LLM 모델 선택
+        if model_id == "external_gemini":
+            if self.external_llm_service.is_available():
+                logger.info("외부 Gemini LLM 사용")
+                result = await self.external_llm_service.generate_response(prompt)
+                self._set_cache(cache_key, result)
+                return result
+            else:
+                logger.warning("외부 LLM 서비스를 사용할 수 없어 로컬 Ollama로 폴백")
+                model_id = "local_ollama"
+        
+        # 로컬 Ollama 모델 사용
+        if model_id == "local_ollama":
+            max_retries = 2  # 재시도 횟수 줄임
+            retry_delay = 1.0  # 재시도 간격 줄임
+            
+            for attempt in range(max_retries):
+                try:
+                    response = requests.post(
+                        f"{self.ollama_base_url}/api/generate",
+                        json={
+                            "model": self.llm_model,
+                            "prompt": prompt,
+                            "stream": False,
+                            "options": {
+                                "temperature": 0.7,
+                                "top_p": 0.9,
+                                "max_tokens": 800  # 토큰 수 제한으로 속도 향상
+                            }
+                        },
+                        timeout=60  # 타임아웃 줄임
+                    )
                     
-            except requests.exceptions.Timeout:
-                logger.warning(f"LLM 호출 타임아웃 (시도 {attempt + 1})")
-                if attempt < max_retries - 1:
-                    await asyncio.sleep(retry_delay)
-                    retry_delay *= 2  # 지수 백오프
-                    
-            except requests.exceptions.ConnectionError:
-                logger.warning(f"LLM 서버 연결 실패 (시도 {attempt + 1})")
-                if attempt < max_retries - 1:
-                    await asyncio.sleep(retry_delay)
-                    retry_delay *= 2
-                    
-            except Exception as e:
-                logger.error(f"LLM 호출 오류 (시도 {attempt + 1}): {str(e)}")
-                if attempt < max_retries - 1:
-                    await asyncio.sleep(retry_delay)
-                    retry_delay *= 2
-                    
-        logger.error(f"LLM 호출 최대 재시도 횟수 초과 ({max_retries}회)")
+                    if response.status_code == 200:
+                        result = response.json()
+                        answer = result.get("response", "").strip()
+                        if answer:
+                            logger.info(f"로컬 LLM 호출 성공 (시도 {attempt + 1})")
+                            self._set_cache(cache_key, answer)
+                            return answer
+                    else:
+                        logger.warning(f"로컬 LLM 호출 실패 (시도 {attempt + 1}): {response.status_code}")
+                        
+                except requests.exceptions.Timeout:
+                    logger.warning(f"로컬 LLM 호출 타임아웃 (시도 {attempt + 1})")
+                    if attempt < max_retries - 1:
+                        await asyncio.sleep(retry_delay)
+                        
+                except requests.exceptions.ConnectionError:
+                    logger.warning(f"로컬 LLM 서버 연결 실패 (시도 {attempt + 1})")
+                    if attempt < max_retries - 1:
+                        await asyncio.sleep(retry_delay)
+                        
+                except Exception as e:
+                    logger.error(f"로컬 LLM 호출 오류 (시도 {attempt + 1}): {str(e)}")
+                    if attempt < max_retries - 1:
+                        await asyncio.sleep(retry_delay)
+                        
+            logger.error(f"로컬 LLM 호출 최대 재시도 횟수 초과 ({max_retries}회)")
+        
         return ""
     
     async def _search_chunks_by_requirement(self, req_id: str) -> List[Dict[str, Any]]:

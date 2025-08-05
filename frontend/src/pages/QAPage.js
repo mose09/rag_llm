@@ -29,6 +29,7 @@ const QAPage = () => {
   const [isMobile, setIsMobile] = useState(false);
   const [selectedLLMModel, setSelectedLLMModel] = useState("local_ollama");
   const [availableLLMModels, setAvailableLLMModels] = useState([]);
+  const [llmModelsLoading, setLlmModelsLoading] = useState(false);
   const messagesEndRef = useRef(null);
 
   const scrollToBottom = () => {
@@ -54,6 +55,7 @@ const QAPage = () => {
   useEffect(() => {
     const fetchInitialData = async () => {
       try {
+        setLlmModelsLoading(true);
         const [filesResponse, typesResponse, agentStatusResponse, llmModelsResponse] = await Promise.all([
           axios.get('/api/files'),
           axios.get('/api/document-types'),
@@ -65,7 +67,11 @@ const QAPage = () => {
         setAvailableDocuments(Array.isArray(filesResponse.data) ? filesResponse.data : filesResponse.data.files || []);
         setDocumentTypes(Array.isArray(typesResponse.data) ? typesResponse.data : typesResponse.data.document_types || []);
         setDocumentAgentStatus(agentStatusResponse.data || {});
-        setAvailableLLMModels(Array.isArray(llmModelsResponse.data) ? llmModelsResponse.data : llmModelsResponse.data.llm_models || []);
+        
+        // LLM 모델 데이터 처리
+        const llmModels = Array.isArray(llmModelsResponse.data) ? llmModelsResponse.data : llmModelsResponse.data.llm_models || [];
+        console.log('LLM 모델 데이터:', llmModels);
+        setAvailableLLMModels(llmModels);
       } catch (error) {
         console.error('Error fetching initial data:', error);
         // 오류 발생시 기본값 설정
@@ -73,6 +79,8 @@ const QAPage = () => {
         setDocumentTypes([]);
         setDocumentAgentStatus({});
         setAvailableLLMModels([]);
+      } finally {
+        setLlmModelsLoading(false);
       }
     };
 
@@ -235,19 +243,68 @@ const QAPage = () => {
       <Collapse size="small" style={{ marginTop: '12px' }}>
         <Panel header={`참조 문서 (${limitedChunks.length}개)`} key="sources">
           <div style={{ maxHeight: '200px', overflowY: 'auto' }}>
-            {limitedChunks.map((chunk, index) => (
-              <div key={index} style={{ 
-                padding: '8px', 
-                border: '1px solid #f0f0f0', 
-                borderRadius: '4px', 
-                marginBottom: '8px',
-                fontSize: '12px'
-              }}>
-                <Text strong>출처:</Text> {chunk.source}<br />
-                <Text strong>유사도:</Text> {(chunk.score * 100).toFixed(1)}%<br />
-                <Text type="secondary">{chunk.content.substring(0, 200)}...</Text>
-              </div>
-            ))}
+            {limitedChunks.map((chunk, index) => {
+              // 조문번호 검색 결과인지 확인
+              const isArticleSearch = chunk.search_type === 'article_metadata' || chunk.search_type === 'article_content';
+              const isRequirementSearch = chunk.search_type === 'requirement_id';
+              const isKeywordSearch = chunk.search_type === 'keyword';
+              
+              // 검색 타입에 따른 배경색 설정
+              let backgroundColor = '#f9f9f9';
+              let borderColor = '#f0f0f0';
+              let tagColor = 'default';
+              
+              if (isArticleSearch) {
+                backgroundColor = '#f6ffed';
+                borderColor = '#b7eb8f';
+                tagColor = 'success';
+              } else if (isRequirementSearch) {
+                backgroundColor = '#e6f7ff';
+                borderColor = '#91d5ff';
+                tagColor = 'processing';
+              } else if (isKeywordSearch) {
+                backgroundColor = '#fff7e6';
+                borderColor = '#ffd591';
+                tagColor = 'warning';
+              }
+              
+              return (
+                <div key={index} style={{ 
+                  padding: '8px', 
+                  border: `1px solid ${borderColor}`, 
+                  borderRadius: '4px', 
+                  marginBottom: '8px',
+                  fontSize: '12px',
+                  backgroundColor: backgroundColor
+                }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px' }}>
+                    <Text strong>출처:</Text> {chunk.source}
+                    <Tag color={tagColor} size="small">
+                      {chunk.search_description || chunk.search_type}
+                    </Tag>
+                  </div>
+                  {chunk.article_number && (
+                    <div style={{ marginBottom: '4px' }}>
+                      <Text strong>조문번호:</Text> {chunk.article_number}
+                      {chunk.match_source && (
+                        <Text type="secondary" style={{ marginLeft: '8px' }}>
+                          ({chunk.match_source === 'metadata' ? '메타데이터' : '내용'} 매칭)
+                        </Text>
+                      )}
+                    </div>
+                  )}
+                  {chunk.requirement_id && (
+                    <div style={{ marginBottom: '4px' }}>
+                      <Text strong>요구사항 ID:</Text> {chunk.requirement_id}
+                    </div>
+                  )}
+                  <div style={{ marginBottom: '4px' }}>
+                    <Text strong>유사도:</Text> {(chunk.score * 100).toFixed(1)}%
+                  </div>
+                  <Text type="secondary">{chunk.content.substring(0, 200)}...</Text>
+                </div>
+              );
+            })}
           </div>
         </Panel>
       </Collapse>
@@ -422,6 +479,7 @@ const QAPage = () => {
             background: '#f8f9fa',
             borderRadius: '6px'
           }}>
+
             {isMobile ? (
               <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
@@ -637,11 +695,39 @@ const QAPage = () => {
                       value={selectedLLMModel}
                       onChange={setSelectedLLMModel}
                       size="small"
-                      style={{ width: '140px' }}
+                      style={{ width: '200px' }}
+                      placeholder="모델 선택"
+                      optionLabelProp="label"
                     >
                       {availableLLMModels.map(model => (
-                        <Option key={model.id} value={model.id}>
-                          {model.name}
+                        <Option 
+                          key={model.id} 
+                          value={model.id}
+                          disabled={model.available === false}
+                          label={model.name}
+                        >
+                          <div style={{ padding: '2px 0' }}>
+                            <div style={{ 
+                              fontWeight: 'bold', 
+                              fontSize: '12px',
+                              color: model.available === false ? '#999' : 'inherit',
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                              whiteSpace: 'nowrap'
+                            }}>
+                              {model.name}
+                              {model.available === false && <Tag color="red" size="small" style={{ marginLeft: 4 }}>사용불가</Tag>}
+                            </div>
+                            <div style={{ 
+                              fontSize: '10px', 
+                              color: model.available === false ? '#ccc' : '#666',
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                              whiteSpace: 'nowrap'
+                            }}>
+                              {model.description}
+                            </div>
+                          </div>
                         </Option>
                       ))}
                     </Select>

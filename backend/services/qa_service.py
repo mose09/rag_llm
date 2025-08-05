@@ -11,6 +11,7 @@ from .file_upload_service import FileUploadService
 from .multi_agent_service import MultiAgentQAService
 from .document_agent_manager import DocumentAgentManager
 from .external_llm_service import ExternalLLMService
+from .azure_openai_service import AzureOpenAIService
 
 logger = logging.getLogger(__name__)
 
@@ -21,6 +22,7 @@ class QAService:
         self._multi_agent_service = None
         self._document_agent_manager = None
         self._external_llm_service = None
+        self._azure_openai_service = None
         self.vector_index_dir = Path("vector_index")
         
         # Ollama 설정
@@ -41,6 +43,15 @@ class QAService:
         self.requirement_patterns = [
             r'[A-Z]{3}-\d{3}',  # ECR-001, SFR-051, DAR-010 등
             r'[A-Z]{2,4}-\d{2,4}',  # 다양한 요구사항 형식
+        ]
+        
+        # 조문번호 패턴 (법령 문서용)
+        self.article_patterns = [
+            r'제\s*(\d+)\s*조',  # 제1조, 제 1 조
+            r'조\s*(\d+)',       # 조1
+            r'(\d+)\s*조',       # 1조
+            r'Article\s*(\d+)',  # Article 1
+            r'조문\s*(\d+)',     # 조문1
         ]
         
         # 한글/영문 단어 추출 패턴
@@ -77,6 +88,13 @@ class QAService:
         if self._external_llm_service is None:
             self._external_llm_service = ExternalLLMService()
         return self._external_llm_service
+    
+    @property
+    def azure_openai_service(self):
+        """지연 초기화된 AzureOpenAIService"""
+        if self._azure_openai_service is None:
+            self._azure_openai_service = AzureOpenAIService()
+        return self._azure_openai_service
         
     async def _check_ollama_health(self) -> bool:
         """Ollama 서버 헬스체크"""
@@ -107,19 +125,22 @@ class QAService:
         try:
             logger.info(f"질의응답 처리 시작: {question[:50]}... (모델: {model_id})")
             
-            # 1. 요구사항 ID 직접 검색
+            # 1. 조문번호 검색 (메타데이터 우선) - 법령 문서용
+            article_results = await self._search_by_article_number(question)
+            
+            # 2. 요구사항 ID 직접 검색
             requirement_results = await self._search_by_requirement_id(question)
             
-            # 2. 키워드 기반 필터링
+            # 3. 키워드 기반 필터링
             keywords = self._extract_keywords(question)
             keyword_results = await self._search_by_keywords(keywords) if keywords else []
             
-            # 3. 유사도 기반 검색
+            # 4. 유사도 기반 검색
             similarity_results = await self.file_upload_service.search_similar_chunks(question, top_k=10)
             
-            # 4. 결과 결합 및 중복 제거
+            # 5. 결과 결합 및 중복 제거 (조문번호 검색 결과 우선)
             all_results = self._combine_and_deduplicate_results(
-                requirement_results, keyword_results, similarity_results
+                article_results, requirement_results, keyword_results, similarity_results
             )
             
             # 5. 컨텍스트 구성
@@ -249,6 +270,119 @@ class QAService:
         except Exception as e:
             logger.error(f"요구사항 ID 검색 오류: {str(e)}")
             return []
+
+    def _normalize_article_number(self, value: str) -> str:
+        # '제 3 조(부칙)' 등도 '3'으로 변환
+        value = str(value).strip().replace(' ', '').replace('(', '').replace(')', '')
+        num = re.search(r'(\d+)', value)
+        return num.group(1) if num else value
+        
+    async def _search_by_article_number(self, question: str) -> List[Dict[str, Any]]:
+        try:
+            results = []
+            # 질문에서 조문번호 추출
+            extracted_articles = []
+            for pattern in self.article_patterns:
+                matches = re.findall(pattern, question, re.IGNORECASE)
+                for match in matches:
+                    # 정규표현식이 group이면 tuple, 그냥 match면 str
+                    article_num = match if isinstance(match, str) else str(match)
+                    extracted_articles.append(article_num)
+
+            if not extracted_articles:
+                logger.info("조문번호가 질문에서 발견되지 않음")
+                return []
+
+            logger.info(f"추출된 조문번호: {extracted_articles}")
+
+            # 메타데이터 파일들에서 조문번호 검색
+            for metadata_file in self.vector_index_dir.glob("*_metadata.json"):
+                try:
+                    with open(metadata_file, 'r', encoding='utf-8') as f:
+                        metadata = json.load(f)
+
+                    for chunk in metadata.get("chunks", []):
+                        meta = chunk.get("metadata", {})
+                        # 모든 조문번호 후보 key를 한꺼번에 체크
+                        for article_num in extracted_articles:
+                            norm_article_num = self._normalize_article_number(article_num)
+                            matched = False
+                            # 후보 key 리스트
+                            for k in ["article_number", "조문번호"]:
+                                meta_val = meta.get(k, "")
+                                norm_meta_val = self._normalize_article_number(meta_val)
+                                # 디버깅용 로그
+                                # print(f"[DEBUG] 질문: {norm_article_num}, 메타({k}): {norm_meta_val}, 원본문자열: {meta_val}")
+                                if norm_article_num and norm_meta_val and norm_article_num == norm_meta_val:
+                                    results.append({
+                                        "filename": metadata["filename"],
+                                        "chunk_id": chunk["chunk_id"],
+                                        "content": chunk["content"],
+                                        "metadata": chunk["metadata"],
+                                        "search_type": "article_metadata",
+                                        "article_number": article_num,
+                                        "similarity_score": 1.0,
+                                        "match_source": f"metadata_{k}"
+                                    })
+                                    matched = True
+                                    break  # 한 번만 넣기
+                            if matched:
+                                break  # 한 chunk에서 여러 번 안넣음
+
+                        # 내용에서 검색 (fallback)
+                        if not matched:
+                            chunk_content = chunk.get("content", "")
+                            for article_num in extracted_articles:
+                                article_patterns_in_content = [
+                                    rf'제\s*{article_num}\s*조',
+                                    rf'조\s*{article_num}',
+                                    rf'{article_num}\s*조',
+                                    rf'Article\s*{article_num}',
+                                    rf'조문\s*{article_num}'
+                                ]
+                                for content_pattern in article_patterns_in_content:
+                                    if re.search(content_pattern, chunk_content, re.IGNORECASE):
+                                        results.append({
+                                            "filename": metadata["filename"],
+                                            "chunk_id": chunk["chunk_id"],
+                                            "content": chunk["content"],
+                                            "metadata": chunk["metadata"],
+                                            "search_type": "article_content",
+                                            "article_number": article_num,
+                                            "similarity_score": 0.9,
+                                            "match_source": "content"
+                                        })
+                                        break
+                                else:
+                                    continue
+                                break
+
+                except Exception as e:
+                    logger.warning(f"파일 {metadata_file} 조문번호 검색 중 오류: {str(e)}")
+                    continue
+
+            # 중복 제거 및 정렬
+            unique_results = []
+            seen_chunks = set()
+            for result in results:
+                chunk_key = f"{result['filename']}_{result['chunk_id']}"
+                if chunk_key not in seen_chunks:
+                    unique_results.append(result)
+                    seen_chunks.add(chunk_key)
+
+            # 메타데이터 매칭을 우선 정렬
+            unique_results.sort(key=lambda x: (
+                x.get("match_source", "").startswith("metadata"),
+                x.get("similarity_score", 0)
+            ), reverse=True)
+
+            logger.info(f"조문번호 검색 완료: {len(unique_results)}개 결과")
+            return unique_results[:10]
+
+        except Exception as e:
+            logger.error(f"조문번호 검색 오류: {str(e)}")
+            return []
+
     
     def _extract_keywords(self, text: str) -> List[str]:
         """키워드 추출 (한글, 영문 단어)"""
@@ -322,7 +456,7 @@ class QAService:
             return []
     
     def _combine_and_deduplicate_results(self, *result_lists: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """결과 결합 및 중복 제거"""
+        """결과 결합 및 중복 제거 (조문번호 검색 결과 우선)"""
         all_results = []
         seen_chunks = set()
         
@@ -335,10 +469,30 @@ class QAService:
                         all_results.append(result)
                         seen_chunks.add(chunk_id)
             
-            # 유사도 점수 기준으로 정렬
-            all_results.sort(key=lambda x: x.get("similarity_score", 0), reverse=True)
+            # 검색 우선순위에 따른 정렬
+            def get_search_priority(result):
+                search_type = result.get("search_type", "")
+                match_source = result.get("match_source", "")
+                
+                # 우선순위: 조문번호 메타데이터 > 조문번호 내용 > 요구사항 ID > 키워드 > 유사도
+                if search_type == "article_metadata" and match_source == "metadata":
+                    return 5
+                elif search_type == "article_content" and match_source == "content":
+                    return 4
+                elif search_type == "requirement_id":
+                    return 3
+                elif search_type == "keyword":
+                    return 2
+                else:  # similarity_search
+                    return 1
             
-            logger.info(f"결과 결합 완료: {len(all_results)}개 고유 결과")
+            # 우선순위와 유사도 점수로 정렬
+            all_results.sort(key=lambda x: (
+                get_search_priority(x),
+                x.get("similarity_score", 0)
+            ), reverse=True)
+            
+            logger.info(f"결과 결합 완료: {len(all_results)}개 고유 결과 (조문번호 우선)")
             return all_results[:15]  # 상위 15개 결과만 사용
             
         except Exception as e:
@@ -346,7 +500,7 @@ class QAService:
             return []
     
     def _build_context(self, results: List[Dict[str, Any]]) -> str:
-        """컨텍스트 구성"""
+        """컨텍스트 구성 (조문번호 검색 결과 강조)"""
         context_parts = []
         current_length = 0
         
@@ -354,9 +508,24 @@ class QAService:
             for i, result in enumerate(results):
                 content = result.get("content", "")
                 chunk_id = result.get("chunk_id", f"chunk_{i}")
+                search_type = result.get("search_type", "")
+                article_number = result.get("article_number", "")
+                requirement_id = result.get("requirement_id", "")
+                match_source = result.get("match_source", "")
                 
-                # 청크 헤더 추가
-                chunk_header = f"\n[청크 {i+1}: {chunk_id}]\n"
+                # 검색 타입에 따른 헤더 구성
+                if search_type == "article_metadata":
+                    chunk_header = f"\n[조문 {article_number} - 메타데이터 매칭: {chunk_id}]\n"
+                elif search_type == "article_content":
+                    chunk_header = f"\n[조문 {article_number} - 내용 매칭: {chunk_id}]\n"
+                elif search_type == "requirement_id":
+                    chunk_header = f"\n[요구사항 {requirement_id}: {chunk_id}]\n"
+                elif search_type == "keyword":
+                    matched_keyword = result.get("matched_keyword", "")
+                    chunk_header = f"\n[키워드 '{matched_keyword}': {chunk_id}]\n"
+                else:
+                    chunk_header = f"\n[유사도 검색: {chunk_id}]\n"
+                
                 chunk_content = f"{content}\n"
                 
                 # 길이 확인
@@ -369,7 +538,7 @@ class QAService:
                 current_length += additional_length
             
             context = "".join(context_parts)
-            logger.info(f"컨텍스트 구성 완료: {len(context)}자")
+            logger.info(f"컨텍스트 구성 완료: {len(context)}자 (조문번호 검색 결과 포함)")
             return context
             
         except Exception as e:
@@ -404,8 +573,31 @@ class QAService:
 
 답변:"""
 
+        # Azure OpenAI 모델 선택
+        if model_id.startswith("azure_"):
+            if self.azure_openai_service.is_available():
+                logger.info(f"Azure OpenAI LLM 사용: {model_id}")
+                try:
+                    # 모델 ID에 따라 실제 모델명 결정
+                    if model_id == "azure_gpt4o":
+                        model_name = "gpt-4o"
+                    elif model_id == "azure_gpt4o_mini":
+                        model_name = "gpt-4o-mini"
+                    else:
+                        model_name = "gpt-4o"  # 기본값
+                    
+                    response = self.azure_openai_service.create_completion(prompt, model_name)
+                    return response
+                except Exception as e:
+                    logger.error(f"Azure OpenAI LLM 오류: {str(e)}")
+                    logger.warning("Azure OpenAI를 사용할 수 없어 로컬 Ollama로 폴백")
+                    model_id = "local_ollama"
+            else:
+                logger.warning("Azure OpenAI 서비스를 사용할 수 없어 로컬 Ollama로 폴백")
+                model_id = "local_ollama"
+        
         # 외부 LLM 모델 선택
-        if model_id == "external_gemini":
+        elif model_id == "external_gemini":
             if self.external_llm_service.is_available():
                 logger.info("외부 Gemini LLM 사용")
                 return await self.external_llm_service.generate_response(prompt)
@@ -463,18 +655,41 @@ class QAService:
         return "죄송합니다. 현재 AI 모델에 연결할 수 없습니다. 나중에 다시 시도해주세요."
     
     def _prepare_source_documents(self, results: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """소스 문서 정리"""
+        """소스 문서 정리 (조문번호 검색 결과 강조)"""
         source_documents = []
         
         try:
             for result in results[:5]:  # 상위 5개 결과만 포함
+                search_type = result.get("search_type", "similarity")
+                article_number = result.get("article_number", "")
+                requirement_id = result.get("requirement_id", "")
+                match_source = result.get("match_source", "")
+                
+                # 검색 타입에 따른 설명 추가
+                search_description = ""
+                if search_type == "article_metadata":
+                    search_description = f"조문 {article_number} (메타데이터 매칭)"
+                elif search_type == "article_content":
+                    search_description = f"조문 {article_number} (내용 매칭)"
+                elif search_type == "requirement_id":
+                    search_description = f"요구사항 {requirement_id}"
+                elif search_type == "keyword":
+                    matched_keyword = result.get("matched_keyword", "")
+                    search_description = f"키워드 '{matched_keyword}'"
+                else:
+                    search_description = "유사도 검색"
+                
                 doc = {
                     "filename": result.get("filename", ""),
                     "chunk_id": result.get("chunk_id", ""),
                     "content": result.get("content", "")[:300] + "..." if len(result.get("content", "")) > 300 else result.get("content", ""),
                     "metadata": result.get("metadata", {}),
                     "similarity_score": result.get("similarity_score", 0),
-                    "search_type": result.get("search_type", "similarity")
+                    "search_type": search_type,
+                    "search_description": search_description,
+                    "article_number": article_number,
+                    "requirement_id": requirement_id,
+                    "match_source": match_source
                 }
                 
                 # 이미지 청크인 경우 base64 데이터 포함

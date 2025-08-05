@@ -3,6 +3,10 @@ import json
 from enum import Enum
 from typing import List, Dict, Any
 from pathlib import Path
+from dotenv import load_dotenv
+
+# .env 파일 로드
+load_dotenv()
 
 class Environment(str, Enum):
     DEVELOPMENT = "development"
@@ -38,6 +42,19 @@ class Settings:
         self.external_llm_api_key = os.getenv("EXTERNAL_LLM_API_KEY", "AIzaSyCR0AdtjavIqKNlPXhNx4kPruzgHAfmlJs")
         self.external_llm_api_url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent"
         self.external_llm_model = "gemini-2.0-flash"
+        
+        # Azure OpenAI 설정
+        self.aoai_endpoint = os.getenv("AOAI_ENDPOINT", "")
+        self.aoai_api_key = os.getenv("AOAI_API_KEY", "")
+        self.aoai_api_version = os.getenv("AOAI_API_VERSION", "2024-10-21")
+        
+        # Azure OpenAI 설정 디버깅
+        print(f"Azure OpenAI 설정 로드: endpoint={self.aoai_endpoint}, api_key={'설정됨' if self.aoai_api_key else '없음'}, api_version={self.aoai_api_version}")
+        self.aoai_deploy_gpt4o_mini = os.getenv("AOAI_DEPLOY_GPT4O_MINI", "gpt-4o-mini")
+        self.aoai_deploy_gpt4o = os.getenv("AOAI_DEPLOY_GPT4O", "gpt-4o")
+        self.aoai_deploy_embed_3_large = os.getenv("AOAI_DEPLOY_EMBED_3_LARGE", "text-embedding-3-large")
+        self.aoai_deploy_embed_3_small = os.getenv("AOAI_DEPLOY_EMBED_3_SMALL", "text-embedding-3-small")
+        self.aoai_deploy_embed_ada = os.getenv("AOAI_DEPLOY_EMBED_ADA", "text-embedding-ada-002")
         
         # 성능 설정
         self.max_retries = int(os.getenv("MAX_RETRIES", "3"))

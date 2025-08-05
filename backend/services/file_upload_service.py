@@ -1,38 +1,38 @@
 import os
 import json
 import time
-import re
-import hashlib
-from pathlib import Path
-from typing import List, Dict, Any, Optional
-import logging
 import asyncio
-from datetime import datetime
-from enum import Enum
-
-import fitz  # PyMuPDF
-import PyPDF2
+import logging
 import requests
 import numpy as np
+from pathlib import Path
+from typing import List, Dict, Any, Optional, Tuple
+from datetime import datetime
+import re
 import faiss
+
 from langchain.text_splitter import RecursiveCharacterTextSplitter
 from langchain.schema import Document
+import fitz  # PyMuPDF
+from PIL import Image
+import io
 
-from .image_processing_service import ImageProcessingService
 from config.settings import settings
+from .image_processing_service import ImageProcessingService
+from .azure_openai_service import AzureOpenAIService
 
 logger = logging.getLogger(__name__)
 
-class DocumentType(Enum):
-    """문서 유형 분류"""
-    RFP = "rfp"                    # 제안요청서 (Request for Proposal)
-    LEGAL = "legal"                # 법령/규정 문서
-    TECHNICAL = "technical"        # 기술 문서
-    BUSINESS = "business"          # 비즈니스 요구사항
-    MANUAL = "manual"              # 매뉴얼/가이드
-    SPECIFICATION = "specification" # 명세서
-    REPORT = "report"              # 보고서
-    GENERAL = "general"            # 일반 문서
+class DocumentType:
+    """문서 유형 열거형"""
+    RFP = "rfp"
+    LEGAL = "legal"
+    TECHNICAL = "technical"
+    BUSINESS = "business"
+    MANUAL = "manual"
+    SPECIFICATION = "specification"
+    REPORT = "report"
+    GENERAL = "general"
 
 class FileUploadService:
     def __init__(self):
@@ -50,68 +50,165 @@ class FileUploadService:
         self._chunks_cache = {}
         self.max_cache_size = 3
         
-        # 문서 유형별 임베딩 전략 설정
+        # 문서 유형별 임베딩 전략 설정 (고급 옵션 포함)
         self.document_embedding_strategies = {
-            DocumentType.RFP.value: {
+            DocumentType.RFP: {
                 "chunk_size": settings.default_chunk_size,
                 "chunk_overlap": settings.default_chunk_overlap,
                 "separators": ["\n\n", "\n", " ", ""],
                 "splitting_method": "requirement_based",
-                "description": "제안요청서 - 요구사항 기반 분할"
+                "description": "제안요청서 - 요구사항 단위 분할 (요구사항 고유번호 ~ - 산출물)",
+                "regex_patterns": [
+                    r'요구사항\s*고유번호',  # 요구사항 고유번호 시작
+                    r'-\s*산출물',  # - 산출물 끝
+                ],
+                "chunking_options": {
+                    "use_regex": True,
+                    "preserve_structure": True,
+                    "min_chunk_size": 200,
+                    "max_chunk_size": 2000,
+                    "smart_boundaries": True,
+                    "requirement_unit": True  # 요구사항 단위 청킹 활성화
+                }
             },
-            DocumentType.LEGAL.value: {
+            DocumentType.LEGAL: {
                 "chunk_size": 800,
                 "chunk_overlap": 150,
                 "separators": ["\n\n", "\n", ".", " ", ""],
                 "splitting_method": "legal_based",
-                "description": "법령/규정 - 조항 기반 분할 (추후 지시에 따라 변경 예정)"
+                "description": "법령/규정 - 조문(제○조), 편, 장, 절단위 구조적 분할. 법령의 논리적 단위를 보존하여 정확한 조문 검색 지원",
+                "regex_patterns": [
+                    r'^(제\d+조(?:의\d+)?)(?:\(([^)]+)\))?',    # '제n조(조문제목)' 패턴 - 조문의2, 조문의3 등도 포함
+                    r'^제\d+편\s*([^\n]*)',  # 제1편
+                    r'^제\d+장\s*([^\n]*)',  # 제1장
+                    r'^제\d+절\s*([^\n]*)',  # 제1절
+                ],
+                "chunking_options": {
+                    "use_regex": True,
+                    "preserve_structure": True,
+                    "min_chunk_size": 100,
+                    "max_chunk_size": 1500,
+                    "smart_boundaries": True,
+                    "legal_structure": True
+                }
             },
-            DocumentType.TECHNICAL.value: {
+            DocumentType.TECHNICAL: {
                 "chunk_size": 1200,
                 "chunk_overlap": 250,
                 "separators": ["\n\n", "\n", " ", ""],
                 "splitting_method": "general",
-                "description": "기술 문서 - 일반적인 분할 전략"
+                "description": "기술 문서 - 일반적인 분할 전략",
+                "regex_patterns": [
+                    r'^\d+\.\s*[가-힣a-zA-Z\s]+',  # 1. 제목
+                    r'^[A-Z]\s*\.\s*[가-힣a-zA-Z\s]+',  # A. 제목
+                    r'^[가-힣]\s*\.\s*[가-힣a-zA-Z\s]+',  # 가. 제목
+                ],
+                "chunking_options": {
+                    "use_regex": False,
+                    "preserve_structure": False,
+                    "min_chunk_size": 300,
+                    "max_chunk_size": 2000,
+                    "smart_boundaries": False
+                }
             },
-            DocumentType.BUSINESS.value: {
+            DocumentType.BUSINESS: {
+                "chunk_size": 1000,
+                "chunk_overlap": 200,
+                "separators": ["\n\n", "\n", " ", ""],
+                "splitting_method": "business_based",
+                "description": "비즈니스 요구사항 - 비즈니스 로직 단위 분할",
+                "regex_patterns": [
+                    r'^[A-Z]{2,4}-\d{3}',  # BR-001 형식
+                    r'^요구사항\s*\d+',  # 요구사항 1
+                    r'^기능\s*\d+',  # 기능 1
+                ],
+                "chunking_options": {
+                    "use_regex": True,
+                    "preserve_structure": True,
+                    "min_chunk_size": 200,
+                    "max_chunk_size": 1800,
+                    "smart_boundaries": True
+                }
+            },
+            DocumentType.MANUAL: {
+                "chunk_size": 800,
+                "chunk_overlap": 150,
+                "separators": ["\n\n", "\n", " ", ""],
+                "splitting_method": "manual_based",
+                "description": "매뉴얼/가이드 - 단계별 분할",
+                "regex_patterns": [
+                    r'^단계\s*\d+',  # 단계 1
+                    r'^Step\s*\d+',  # Step 1
+                    r'^\d+\.\s*[가-힣a-zA-Z\s]+',  # 1. 제목
+                ],
+                "chunking_options": {
+                    "use_regex": True,
+                    "preserve_structure": True,
+                    "min_chunk_size": 150,
+                    "max_chunk_size": 1200,
+                    "smart_boundaries": True
+                }
+            },
+            DocumentType.SPECIFICATION: {
+                "chunk_size": 1000,
+                "chunk_overlap": 200,
+                "separators": ["\n\n", "\n", " ", ""],
+                "splitting_method": "specification_based",
+                "description": "명세서 - 기능별 분할",
+                "regex_patterns": [
+                    r'^기능\s*\d+',  # 기능 1
+                    r'^요구사항\s*\d+',  # 요구사항 1
+                    r'^인터페이스\s*\d+',  # 인터페이스 1
+                ],
+                "chunking_options": {
+                    "use_regex": True,
+                    "preserve_structure": True,
+                    "min_chunk_size": 200,
+                    "max_chunk_size": 1800,
+                    "smart_boundaries": True
+                }
+            },
+            DocumentType.REPORT: {
+                "chunk_size": 1200,
+                "chunk_overlap": 250,
+                "separators": ["\n\n", "\n", " ", ""],
+                "splitting_method": "report_based",
+                "description": "보고서 - 섹션별 분할",
+                "regex_patterns": [
+                    r'^[0-9]+\s*\.\s*[가-힣a-zA-Z\s]+',  # 1. 제목
+                    r'^[0-9]+\s*\.\s*[0-9]+\s*\.\s*[가-힣a-zA-Z\s]+',  # 1.1. 제목
+                    r'^[가-힣]\s*\.\s*[가-힣a-zA-Z\s]+',  # 가. 제목
+                ],
+                "chunking_options": {
+                    "use_regex": True,
+                    "preserve_structure": True,
+                    "min_chunk_size": 300,
+                    "max_chunk_size": 2000,
+                    "smart_boundaries": True
+                }
+            },
+            DocumentType.GENERAL: {
                 "chunk_size": settings.default_chunk_size,
                 "chunk_overlap": settings.default_chunk_overlap,
                 "separators": ["\n\n", "\n", " ", ""],
                 "splitting_method": "general",
-                "description": "비즈니스 문서 - 일반적인 분할 전략"
-            },
-            DocumentType.MANUAL.value: {
-                "chunk_size": 1500,
-                "chunk_overlap": 300,
-                "separators": ["\n\n", "\n", " ", ""],
-                "splitting_method": "general",
-                "description": "매뉴얼 - 일반적인 분할 전략"
-            },
-            DocumentType.SPECIFICATION.value: {
-                "chunk_size": settings.default_chunk_size,
-                "chunk_overlap": settings.default_chunk_overlap,
-                "separators": ["\n\n", "\n", " ", ""],
-                "splitting_method": "general",
-                "description": "명세서 - 일반적인 분할 전략"
-            },
-            DocumentType.REPORT.value: {
-                "chunk_size": settings.default_chunk_size,
-                "chunk_overlap": settings.default_chunk_overlap,
-                "separators": ["\n\n", "\n", " ", ""],
-                "splitting_method": "general",
-                "description": "보고서 - 일반적인 분할 전략"
-            },
-            DocumentType.GENERAL.value: {
-                "chunk_size": settings.default_chunk_size,
-                "chunk_overlap": settings.default_chunk_overlap,
-                "separators": ["\n\n", "\n", " ", ""],
-                "splitting_method": "general",
-                "description": "일반 문서 - 일반적인 분할 전략"
+                "description": "일반 문서 - 기본 분할 전략",
+                "regex_patterns": [],
+                "chunking_options": {
+                    "use_regex": False,
+                    "preserve_structure": False,
+                    "min_chunk_size": 200,
+                    "max_chunk_size": 2000,
+                    "smart_boundaries": False
+                }
             }
         }
         
         # 이미지 처리 서비스 초기화
         self.image_service = ImageProcessingService()
+        
+        # Azure OpenAI 서비스 초기화
+        self.azure_openai_service = AzureOpenAIService()
         
         # 요구사항 패턴 정의 (RFP용)
         self.requirement_patterns = [
@@ -146,30 +243,47 @@ class FileUploadService:
     def get_document_types(self) -> List[Dict[str, str]]:
         """사용 가능한 문서 유형 목록 반환"""
         return [
-            {"value": DocumentType.RFP.value, "label": "제안요청서 (RFP)", "description": "제안요청서, 입찰 문서"},
-            {"value": DocumentType.LEGAL.value, "label": "법령/규정", "description": "법령, 규정, 정책 문서"},
-            {"value": DocumentType.TECHNICAL.value, "label": "기술 문서", "description": "기술 명세서, 시스템 문서"},
-            {"value": DocumentType.BUSINESS.value, "label": "비즈니스 요구사항", "description": "사업 계획서, 요구사항 문서"},
-            {"value": DocumentType.MANUAL.value, "label": "매뉴얼/가이드", "description": "사용자 매뉴얼, 운영 가이드"},
-            {"value": DocumentType.SPECIFICATION.value, "label": "명세서", "description": "소프트웨어 명세서, 설계 문서"},
-            {"value": DocumentType.REPORT.value, "label": "보고서", "description": "분석 보고서, 연구 문서"},
-            {"value": DocumentType.GENERAL.value, "label": "일반 문서", "description": "기타 일반적인 문서"}
+            {"value": DocumentType.RFP, "label": "제안요청서 (RFP)", "description": "제안요청서, 입찰 문서"},
+            {"value": DocumentType.LEGAL, "label": "법령/규정", "description": "법령, 규정, 정책 문서"},
+            {"value": DocumentType.TECHNICAL, "label": "기술 문서", "description": "기술 명세서, 시스템 문서"},
+            {"value": DocumentType.BUSINESS, "label": "비즈니스 요구사항", "description": "사업 계획서, 요구사항 문서"},
+            {"value": DocumentType.MANUAL, "label": "매뉴얼/가이드", "description": "사용자 매뉴얼, 운영 가이드"},
+            {"value": DocumentType.SPECIFICATION, "label": "명세서", "description": "소프트웨어 명세서, 설계 문서"},
+            {"value": DocumentType.REPORT, "label": "보고서", "description": "분석 보고서, 연구 문서"},
+            {"value": DocumentType.GENERAL, "label": "일반 문서", "description": "기타 일반적인 문서"}
         ]
     
     def get_embedding_strategy(self, document_type: str) -> Dict[str, Any]:
         """특정 문서 유형의 임베딩 전략 정보 반환"""
         return self.document_embedding_strategies.get(
             document_type, 
-            self.document_embedding_strategies[DocumentType.GENERAL.value]
+            self.document_embedding_strategies[DocumentType.GENERAL]
         )
     
     def get_all_embedding_strategies(self) -> Dict[str, Dict[str, Any]]:
         """모든 문서 유형의 임베딩 전략 정보 반환"""
         return self.document_embedding_strategies.copy()
     
+    def update_embedding_strategy(self, document_type: str, strategy: Dict[str, Any]) -> Dict[str, Any]:
+        """특정 문서 유형의 임베딩 전략 업데이트"""
+        try:
+            # 기존 전략이 있는지 확인
+            if document_type not in self.document_embedding_strategies:
+                raise ValueError(f"알 수 없는 문서 유형: {document_type}")
+            
+            # 전략 업데이트
+            self.document_embedding_strategies[document_type].update(strategy)
+            
+            logger.info(f"임베딩 전략 업데이트 완료: {document_type}")
+            return self.document_embedding_strategies[document_type]
+            
+        except Exception as e:
+            logger.error(f"임베딩 전략 업데이트 오류: {str(e)}")
+            raise e
+    
     def _get_text_splitter(self, document_type: str) -> RecursiveCharacterTextSplitter:
         """문서 유형별 텍스트 분할기 반환"""
-        strategy = self.document_embedding_strategies.get(document_type, self.document_embedding_strategies[DocumentType.GENERAL.value])
+        strategy = self.document_embedding_strategies.get(document_type, self.document_embedding_strategies[DocumentType.GENERAL])
         
         return RecursiveCharacterTextSplitter(
             chunk_size=strategy["chunk_size"],
@@ -178,18 +292,24 @@ class FileUploadService:
             separators=strategy["separators"]
         )
     
-    async def process_file(self, file_path: Path, document_type: str = DocumentType.GENERAL.value) -> Dict[str, Any]:
-        """파일 처리 및 임베딩"""
+    async def process_file(self, file_path: Path, document_type: str = DocumentType.GENERAL, 
+                          embedding_provider: str = "ollama", embedding_model: str = None) -> Dict[str, Any]:
+        """파일 처리 및 임베딩 (임베딩 제공자 선택 가능)"""
         start_time = time.time()
         
         try:
-            logger.info(f"파일 처리 시작: {file_path.name}, 문서 유형: {document_type}")
+            logger.info(f"파일 처리 시작: {file_path.name}, 문서 유형: {document_type}, 임베딩 제공자: {embedding_provider}")
             
             # 문서 유형 검증
-            valid_types = [dt.value for dt in DocumentType]
+            valid_types = [DocumentType.RFP, DocumentType.LEGAL, DocumentType.TECHNICAL, DocumentType.BUSINESS, DocumentType.MANUAL, DocumentType.SPECIFICATION, DocumentType.REPORT, DocumentType.GENERAL]
             if document_type not in valid_types:
-                document_type = DocumentType.GENERAL.value
+                document_type = DocumentType.GENERAL
                 logger.warning(f"잘못된 문서 유형, 기본값으로 설정: {document_type}")
+            
+            # 임베딩 제공자 검증
+            if embedding_provider == "azure_openai" and not self.azure_openai_service.is_available():
+                logger.warning("Azure OpenAI가 사용할 수 없습니다. Ollama로 대체합니다.")
+                embedding_provider = "ollama"
             
             # 문서 유형별 임베딩 전략 로그
             strategy = self.document_embedding_strategies[document_type]
@@ -202,14 +322,16 @@ class FileUploadService:
             images_data = await self.image_service.extract_images_from_pdf(file_path)
             
             # 3. 문서 유형별 텍스트 분할
+            # 파일명을 인스턴스 변수로 저장 (법령 청킹에서 사용)
+            self._current_filename = file_path.name
             chunks = self._split_text_by_document_type(extracted_text, document_type)
             
             # 4. 이미지 청크 추가
             image_chunks = self._create_image_chunks(images_data)
             chunks.extend(image_chunks)
             
-            # 5. 임베딩 생성
-            embeddings = await self._generate_embeddings(chunks, document_type)
+            # 5. 임베딩 생성 (선택된 제공자 사용)
+            embeddings = await self._generate_embeddings(chunks, document_type, embedding_provider, embedding_model)
             
             # 6. FAISS 인덱스 생성 및 저장
             await self._create_and_save_faiss_index(file_path, chunks, embeddings)
@@ -358,200 +480,439 @@ class FileUploadService:
         return text
     
     def _split_text_by_document_type(self, text: str, document_type: str) -> List[Document]:
-        """문서 유형별로 텍스트 분할"""
-        chunks = []
-        splitter = self._get_text_splitter(document_type)
-        
-        if document_type == DocumentType.RFP.value:
-            # RFP는 요구사항 기반 분할 (현재 방식 유지)
-            requirement_matches = []
-            for pattern in self.requirement_patterns:
-                matches = list(re.finditer(pattern, text))
-                requirement_matches.extend(matches)
+        """문서 유형별 텍스트 분할 (정규식 기반 고급 분할 지원)"""
+        try:
+            strategy = self.document_embedding_strategies.get(document_type, self.document_embedding_strategies[DocumentType.GENERAL])
             
-            requirement_matches.sort(key=lambda x: x.start())
+            # 요구사항 단위 청킹 확인 (RFP 전용)
+            if (document_type == DocumentType.RFP and 
+                strategy.get("chunking_options", {}).get("requirement_unit", False)):
+                logger.info(f"요구사항 단위 청킹 사용: {document_type}")
+                return self._split_text_by_requirement_unit(text, document_type, strategy)
             
-            if requirement_matches:
-                for i, match in enumerate(requirement_matches):
-                    req_id = match.group()
-                    start_pos = match.start()
-                    
-                    if i + 1 < len(requirement_matches):
-                        end_pos = requirement_matches[i + 1].start()
-                    else:
-                        end_pos = len(text)
-                    
-                    chunk_text = text[start_pos:end_pos].strip()
-                    
-                    if chunk_text:
-                        chunk_id = f"{req_id}_{hashlib.md5(chunk_text.encode()).hexdigest()[:8]}"
-                        chunks.append(Document(
-                            page_content=chunk_text,
-                            metadata={
-                                "chunk_id": chunk_id,
-                                "requirement_id": req_id,
-                                "chunk_type": "requirement",
-                                "start_pos": start_pos,
-                                "end_pos": end_pos,
-                                "document_type": document_type
-                            }
-                        ))
+            # 법령 구조 기반 분할 확인 (LEGAL 전용)
+            elif document_type == DocumentType.LEGAL:
+                logger.info(f"법령 구조 기반 분할 사용: {document_type}")
+                return self._split_legal_text_by_articles(text, document_type)
             
-            # 요구사항이 없는 경우 일반 분할
-            if not chunks:
-                text_chunks = splitter.split_text(text)
-                for i, chunk_text in enumerate(text_chunks):
-                    chunk_id = f"chunk_{i}_{hashlib.md5(chunk_text.encode()).hexdigest()[:8]}"
-                    chunks.append(Document(
-                        page_content=chunk_text,
+            # 정규식 기반 분할 사용 여부 확인
+            elif strategy.get("chunking_options", {}).get("use_regex", False) and strategy.get("regex_patterns"):
+                logger.info(f"정규식 기반 분할 사용: {document_type}")
+                return self._split_text_with_regex(text, document_type, strategy)
+            else:
+                logger.info(f"일반 분할 사용: {document_type}")
+                return self._split_text_general(text, document_type, strategy)
+                
+        except Exception as e:
+            logger.error(f"텍스트 분할 오류: {str(e)}")
+            # 기본 분할로 폴백
+            return self._fallback_text_split(text)
+    
+    def _split_text_by_requirement_unit(self, text: str, document_type: str, strategy: Dict[str, Any]) -> List[Document]:
+        """요구사항 단위 텍스트 분할 (요구사항 고유번호 ~ - 산출물)"""
+        try:
+            regex_patterns = strategy.get("regex_patterns", [])
+            chunking_options = strategy.get("chunking_options", {})
+            
+            # 요구사항 시작 패턴과 끝 패턴
+            start_pattern = r'요구사항\s*고유번호'
+            end_pattern = r'-\s*산출물'
+            
+            chunks = []
+            current_chunk = []
+            in_requirement = False
+            
+            # 텍스트를 라인별로 분할
+            lines = text.split('\n')
+            
+            for line in lines:
+                line = line.strip()
+                if not line:
+                    continue
+                
+                # 요구사항 시작 확인
+                if re.search(start_pattern, line, re.IGNORECASE):
+                    # 이전 청크가 있으면 저장
+                    if current_chunk:
+                        chunk_text = '\n'.join(current_chunk)
+                        if chunk_text.strip():
+                            chunks.append(chunk_text)
+                    current_chunk = [line]
+                    in_requirement = True
+                    continue
+                
+                # 요구사항 끝 확인
+                if in_requirement and re.search(end_pattern, line, re.IGNORECASE):
+                    current_chunk.append(line)
+                    # 요구사항 단위 청크 저장
+                    chunk_text = '\n'.join(current_chunk)
+                    if chunk_text.strip():
+                        chunks.append(chunk_text)
+                    current_chunk = []
+                    in_requirement = False
+                    continue
+                
+                # 현재 라인 추가
+                if in_requirement:
+                    current_chunk.append(line)
+                else:
+                    # 요구사항 외부 텍스트는 별도 청크로 처리
+                    if line.strip():
+                        chunks.append(line)
+            
+            # 마지막 청크 처리
+            if current_chunk:
+                chunk_text = '\n'.join(current_chunk)
+                if chunk_text.strip():
+                    chunks.append(chunk_text)
+            
+            # Document 객체로 변환
+            documents = []
+            for i, chunk in enumerate(chunks):
+                if chunk.strip():
+                    # 요구사항 단위인지 확인
+                    is_requirement_unit = bool(re.search(start_pattern, chunk, re.IGNORECASE))
+                    
+                    doc = Document(
+                        page_content=chunk.strip(),
                         metadata={
-                            "chunk_id": chunk_id,
+                            "chunk_id": f"requirement_chunk_{i}",
+                            "chunk_type": "requirement_unit" if is_requirement_unit else "text",
+                            "document_type": document_type,
+                            "chunk_index": i,
+                            "chunk_size": len(chunk),
+                            "splitting_method": "requirement_based",
+                            "regex_based": True,
+                            "patterns_used": regex_patterns,
+                            "is_requirement_unit": is_requirement_unit
+                        }
+                    )
+                    documents.append(doc)
+            
+            logger.info(f"요구사항 단위 분할 완료: {len(documents)}개 청크 생성")
+            return documents
+            
+        except Exception as e:
+            logger.error(f"요구사항 단위 분할 오류: {str(e)}")
+            return self._split_text_general(text, document_type, strategy)
+    
+    def _split_text_with_regex(self, text: str, document_type: str, strategy: Dict[str, Any]) -> List[Document]:
+        """정규식 기반 텍스트 분할"""
+        try:
+            regex_patterns = strategy.get("regex_patterns", [])
+            chunking_options = strategy.get("chunking_options", {})
+            
+            # 텍스트를 라인별로 분할
+            lines = text.split('\n')
+            chunks = []
+            current_chunk = []
+            current_size = 0
+            
+            min_chunk_size = chunking_options.get("min_chunk_size", 200)
+            max_chunk_size = chunking_options.get("max_chunk_size", 2000)
+            
+            for line in lines:
+                line = line.strip()
+                if not line:
+                    continue
+                
+                # 정규식 패턴 매칭 확인
+                is_boundary = False
+                for pattern in regex_patterns:
+                    if re.match(pattern, line):
+                        is_boundary = True
+                        break
+                
+                # 청크 경계 확인
+                if is_boundary and current_chunk and current_size >= min_chunk_size:
+                    # 현재 청크 저장
+                    chunk_text = '\n'.join(current_chunk)
+                    if chunk_text.strip():
+                        chunks.append(chunk_text)
+                    current_chunk = []
+                    current_size = 0
+                
+                # 라인 추가
+                current_chunk.append(line)
+                current_size += len(line)
+                
+                # 최대 크기 초과 시 강제 분할
+                if current_size >= max_chunk_size:
+                    chunk_text = '\n'.join(current_chunk)
+                    if chunk_text.strip():
+                        chunks.append(chunk_text)
+                    current_chunk = []
+                    current_size = 0
+            
+            # 마지막 청크 처리
+            if current_chunk:
+                chunk_text = '\n'.join(current_chunk)
+                if chunk_text.strip():
+                    chunks.append(chunk_text)
+            
+            # Document 객체로 변환
+            documents = []
+            for i, chunk in enumerate(chunks):
+                if chunk.strip():
+                    doc = Document(
+                        page_content=chunk.strip(),
+                        metadata={
+                            "chunk_id": f"chunk_{i}",
+                            "chunk_type": "text",
+                            "document_type": document_type,
+                            "chunk_index": i,
+                            "chunk_size": len(chunk),
+                            "splitting_method": strategy["splitting_method"],
+                            "regex_based": True,
+                            "patterns_used": regex_patterns
+                        }
+                    )
+                    documents.append(doc)
+            
+            logger.info(f"정규식 기반 분할 완료: {len(documents)}개 청크 생성")
+            return documents
+            
+        except Exception as e:
+            logger.error(f"정규식 기반 분할 오류: {str(e)}")
+            return self._split_text_general(text, document_type, strategy)
+    
+    def _split_text_general(self, text: str, document_type: str, strategy: Dict[str, Any]) -> List[Document]:
+        """일반 텍스트 분할"""
+        try:
+            # 문서 유형별 분할기 가져오기
+            text_splitter = self._get_text_splitter(document_type)
+            
+            # 텍스트 분할
+            chunks = text_splitter.split_text(text)
+            
+            # 청크를 Document 객체로 변환
+            documents = []
+            for i, chunk in enumerate(chunks):
+                if chunk.strip():  # 빈 청크 제외
+                    doc = Document(
+                        page_content=chunk.strip(),
+                        metadata={
+                            "chunk_id": f"chunk_{i}",
+                            "chunk_type": "text",
+                            "document_type": document_type,
+                            "chunk_index": i,
+                            "chunk_size": len(chunk),
+                            "splitting_method": strategy["splitting_method"],
+                            "regex_based": False
+                        }
+                    )
+                    documents.append(doc)
+            
+            logger.info(f"일반 분할 완료: {len(documents)}개 청크 생성")
+            return documents
+            
+        except Exception as e:
+            logger.error(f"일반 분할 오류: {str(e)}")
+            return self._fallback_text_split(text)
+    
+    def _fallback_text_split(self, text: str) -> List[Document]:
+        """폴백 텍스트 분할"""
+        try:
+            # 기본 분할기 사용
+            splitter = RecursiveCharacterTextSplitter(
+                chunk_size=1000,
+                chunk_overlap=200,
+                length_function=len,
+                separators=["\n\n", "\n", " ", ""]
+            )
+            
+            chunks = splitter.split_text(text)
+            documents = []
+            
+            for i, chunk in enumerate(chunks):
+                if chunk.strip():
+                    doc = Document(
+                        page_content=chunk.strip(),
+                        metadata={
+                            "chunk_id": f"fallback_chunk_{i}",
                             "chunk_type": "text",
                             "chunk_index": i,
-                            "document_type": document_type
+                            "chunk_size": len(chunk),
+                            "splitting_method": "fallback",
+                            "regex_based": False
                         }
-                    ))
+                    )
+                    documents.append(doc)
+            
+            logger.info(f"폴백 분할 완료: {len(documents)}개 청크 생성")
+            return documents
+            
+        except Exception as e:
+            logger.error(f"폴백 분할 오류: {str(e)}")
+            # 최소한 하나의 Document 객체는 반환
+            return [Document(
+                page_content=text[:1000] if text else "빈 문서",
+                metadata={
+                    "chunk_id": "error_fallback_chunk",
+                    "chunk_type": "text",
+                    "chunk_index": 0,
+                    "chunk_size": len(text) if text else 0,
+                    "splitting_method": "error_fallback",
+                    "regex_based": False
+                }
+            )]
+    
+    def _split_legal_text_by_articles(self, text: str, document_type: str) -> List[Document]:
+        """법령 문서를 조문 단위로 분할 (편/장/절/조 구조 지원)"""
+        chunks = []
         
-        elif document_type == DocumentType.LEGAL.value:
-            # LEGAL은 법령 특화 분할 (조문/항/호 단위)
-            chunks = self._split_legal_text_by_articles(text, document_type)
+        # 텍스트를 라인별로 분할
+        lines = text.split('\n')
+        current_chunk = None
+        current_structure = {"편": "", "장": "", "절": "", "조문번호": "", "조문제목": ""}
+        chunk_id_counter = 1
         
-        else:
-            # 일반 문서는 기본 분할기 사용
-            text_chunks = splitter.split_text(text)
-            for i, chunk_text in enumerate(text_chunks):
-                chunk_id = f"chunk_{i}_{hashlib.md5(chunk_text.encode()).hexdigest()[:8]}"
-                chunks.append(Document(
-                    page_content=chunk_text,
-                    metadata={
-                        "chunk_id": chunk_id,
-                        "chunk_type": "text",
-                        "chunk_index": i,
-                        "document_type": document_type
-                    }
-                ))
+        for line in lines:
+            line = line.strip()
+            if not line:
+                continue
+            
+            # 편(Part) 패턴 확인
+            part_match = re.search(r'제\s*(\d+)\s*편\s*(.+)?', line)
+            if part_match:
+                # 이전 청크 저장
+                if current_chunk and current_chunk["text"].strip():
+                    chunks.append(self._create_legal_document(current_chunk, document_type, chunk_id_counter))
+                    chunk_id_counter += 1
+                
+                # 새로운 편 시작
+                current_structure["편"] = f"제{part_match.group(1)}편"
+                current_structure["장"] = ""
+                current_structure["절"] = ""
+                current_structure["조문번호"] = ""
+                current_structure["조문제목"] = ""
+                
+                current_chunk = {
+                    "meta": current_structure.copy(),
+                    "text": line
+                }
+                continue
+            
+            # 장(Chapter) 패턴 확인
+            chapter_match = re.search(r'제\s*(\d+)\s*장\s*(.+)?', line)
+            if chapter_match:
+                # 이전 청크 저장
+                if current_chunk and current_chunk["text"].strip():
+                    chunks.append(self._create_legal_document(current_chunk, document_type, chunk_id_counter))
+                    chunk_id_counter += 1
+                
+                # 새로운 장 시작
+                current_structure["장"] = f"제{chapter_match.group(1)}장"
+                current_structure["절"] = ""
+                current_structure["조문번호"] = ""
+                current_structure["조문제목"] = ""
+                
+                current_chunk = {
+                    "meta": current_structure.copy(),
+                    "text": line
+                }
+                continue
+            
+            # 절(Section) 패턴 확인
+            section_match = re.search(r'제\s*(\d+)\s*절\s*(.+)?', line)
+            if section_match:
+                # 이전 청크 저장
+                if current_chunk and current_chunk["text"].strip():
+                    chunks.append(self._create_legal_document(current_chunk, document_type, chunk_id_counter))
+                    chunk_id_counter += 1
+                
+                # 새로운 절 시작
+                current_structure["절"] = f"제{section_match.group(1)}절"
+                current_structure["조문번호"] = ""
+                current_structure["조문제목"] = ""
+                
+                current_chunk = {
+                    "meta": current_structure.copy(),
+                    "text": line
+                }
+                continue
+            
+            # 조문(Article) 패턴 확인 - 더 정확한 패턴으로 수정
+            article_match = re.search(r'제\s*(\d+)\s*조(?:\s*\(([^)]+)\))?', line)
+            # 추가 패턴: 조문번호만 있는 경우도 확인
+            if not article_match:
+                article_match = re.search(r'^(\d+)\s*조(?:\s*\(([^)]+)\))?', line)
+            if article_match:
+                # 이전 청크 저장
+                if current_chunk and current_chunk["text"].strip():
+                    chunks.append(self._create_legal_document(current_chunk, document_type, chunk_id_counter))
+                    chunk_id_counter += 1
+                
+                # 새로운 조문 시작
+                article_num = article_match.group(1)
+                article_title = article_match.group(2) if article_match.group(2) else ""
+                
+                # 조문번호 형식 통일
+                if line.startswith('제'):
+                    current_structure["조문번호"] = f"제{article_num}조"
+                else:
+                    current_structure["조문번호"] = f"제{article_num}조"
+                current_structure["조문제목"] = article_title
+                
+                current_chunk = {
+                    "meta": current_structure.copy(),
+                    "text": line
+                }
+                continue
+            
+            # 일반 텍스트 라인
+            if current_chunk:
+                current_chunk["text"] += "\n" + line
+            else:
+                # 구조 정보가 없는 경우 기본 청크 생성
+                current_chunk = {
+                    "meta": current_structure.copy(),
+                    "text": line
+                }
+        
+        # 마지막 청크 저장
+        if current_chunk and current_chunk["text"].strip():
+            chunks.append(self._create_legal_document(current_chunk, document_type, chunk_id_counter))
         
         return chunks
     
-    def _split_legal_text_by_articles(self, text: str, document_type: str) -> List[Document]:
-        """법령 문서를 조문/항/호 단위로 분할"""
-        chunks = []
+    def _create_legal_document(self, chunk_data: Dict[str, Any], document_type: str, chunk_id: int) -> Document:
+        """법령 청크를 Document 객체로 변환"""
+        # 파일명 추출 (process_file에서 전달받은 파일명 사용)
+        filename = getattr(self, '_current_filename', 'unknown.pdf')
         
-        # 1. 조문(Article) 단위로 1차 분할
-        article_pattern = self.legal_patterns["article"]
-        article_matches = list(re.finditer(article_pattern, text))
+        metadata = {
+            "text": chunk_data["text"],
+            "page": 1,  # 기본값, 필요시 수정 가능
+            "filename": filename,
+            "조문번호": chunk_data["meta"]["조문번호"],
+            "조문제목": chunk_data["meta"]["조문제목"],
+            "편": chunk_data["meta"]["편"],
+            "장": chunk_data["meta"]["장"],
+            "절": chunk_data["meta"]["절"],
+            "id": chunk_id
+        }
         
-        if article_matches:
-            for i, match in enumerate(article_matches):
-                article_number = match.group(1)
-                article_title = self._extract_article_title(match.group())
-                start_pos = match.start()
-                
-                # 다음 조문까지 또는 텍스트 끝까지
-                if i + 1 < len(article_matches):
-                    end_pos = article_matches[i + 1].start()
-                else:
-                    end_pos = len(text)
-                
-                article_text = text[start_pos:end_pos].strip()
-                
-                if article_text:
-                    # 조문 내에서 항(paragraph) 분할
-                    paragraph_chunks = self._split_article_by_paragraphs(
-                        article_text, article_number, article_title, start_pos, document_type
-                    )
-                    chunks.extend(paragraph_chunks)
+        # 영어 메타데이터 필드 추가
+        metadata["article_number"] = metadata.get("조문번호", "")
+        metadata["article_title"] = metadata.get("조문제목", "")
+        metadata["chapter"] = metadata.get("편", "")
+        metadata["section"] = metadata.get("장", "")
+        metadata["subsection"] = metadata.get("절", "")
         
-        # 조문이 없는 경우 특수 섹션으로 분할
-        if not chunks:
-            chunks = self._split_legal_special_sections(text, document_type)
-        
-        return chunks
+        return Document(
+            page_content=chunk_data["text"],
+            metadata=metadata
+        )
     
     def _extract_article_title(self, article_match: str) -> str:
         """조문 제목 추출 (예: 제1조(상인-당연상인) -> 상인-당연상인)"""
         title_match = re.search(r'\(([^)]+)\)', article_match)
         return title_match.group(1) if title_match else ""
     
-    def _split_article_by_paragraphs(self, article_text: str, article_number: str, article_title: str, 
-                                   base_pos: int, document_type: str) -> List[Document]:
-        """조문을 항 단위로 분할"""
-        chunks = []
-        paragraph_pattern = self.legal_patterns["paragraph"]
-        paragraph_matches = list(re.finditer(paragraph_pattern, article_text))
-        
-        if paragraph_matches:
-            for i, match in enumerate(paragraph_matches):
-                para_symbol = match.group()
-                start_pos = match.start()
-                
-                # 다음 항까지 또는 조문 끝까지
-                if i + 1 < len(paragraph_matches):
-                    end_pos = paragraph_matches[i + 1].start()
-                else:
-                    end_pos = len(article_text)
-                
-                para_text = article_text[start_pos:end_pos].strip()
-                
-                if para_text:
-                    # 법령 메타데이터 추출
-                    legal_metadata = self._extract_legal_metadata(
-                        para_text, article_number, article_title, para_symbol, document_type
-                    )
-                    
-                    chunks.append(Document(
-                        page_content=para_text,
-                        metadata=legal_metadata
-                    ))
-        else:
-            # 항이 없는 경우 조문 전체를 하나의 청크로
-            legal_metadata = self._extract_legal_metadata(
-                article_text, article_number, article_title, "", document_type
-            )
-            
-            chunks.append(Document(
-                page_content=article_text,
-                metadata=legal_metadata
-            ))
-        
-        return chunks
+    # 기존 항 단위 분할 메서드는 제거 (새로운 구조 기반 분할로 대체)
     
-    def _extract_legal_metadata(self, text: str, article_number: str, article_title: str, 
-                               paragraph_symbol: str, document_type: str) -> Dict[str, Any]:
-        """법령 메타데이터 추출"""
-        # 키워드 추출
-        keywords = self._extract_legal_keywords(text)
-        
-        # 특수 패턴 탐지
-        special_patterns = self._detect_legal_special_patterns(text)
-        
-        # 참조 조문 추출
-        references = self._extract_legal_references(text)
-        
-        metadata = {
-            "chunk_id": f"제{article_number}조_{paragraph_symbol}_{hashlib.md5(text.encode()).hexdigest()[:8]}",
-            "chunk_type": "legal_article",
-            "document_type": document_type,
-            
-            # 법령 구조 정보
-            "law_title": "상법",  # 추후 동적으로 추출
-            "law_version": "2025.1.31",  # 추후 동적으로 추출
-            "article_number": f"제{article_number}조",
-            "article_title": article_title,
-            "paragraph_symbol": paragraph_symbol,
-            "full_title": f"제{article_number}조({article_title})" if article_title else f"제{article_number}조",
-            
-            # 법령 내용 분석
-            "keywords": keywords,
-            "special_patterns": special_patterns,
-            "references": references,
-            
-            # 검색 최적화
-            "search_priority": self._calculate_legal_search_priority(text, special_patterns),
-            "content_type": self._classify_legal_content_type(text, special_patterns)
-        }
-        
-        return metadata
+    # 기존 복잡한 메타데이터 추출 메서드는 제거 (새로운 구조 기반 메타데이터로 대체)
     
     def _extract_legal_keywords(self, text: str) -> List[str]:
         """법령 키워드 추출"""
@@ -695,15 +1056,32 @@ class FileUploadService:
         
         return chunks
     
-    async def _generate_embeddings(self, chunks: List[Document], document_type: str) -> np.ndarray:
-        """문서 유형별 임베딩 생성"""
+    async def _generate_embeddings(self, chunks: List[Document], document_type: str, embedding_provider: str = "ollama", embedding_model: str = None) -> np.ndarray:
+        """문서 유형별 임베딩 생성 (Ollama 또는 Azure OpenAI 선택 가능)"""
         embeddings = []
         strategy = self.document_embedding_strategies[document_type]
         
-        logger.info(f"임베딩 생성 시작: {len(chunks)}개 청크, 전략: {strategy['description']}")
+        logger.info(f"임베딩 생성 시작: {len(chunks)}개 청크, 전략: {strategy['description']}, 제공자: {embedding_provider}")
         
+        # Azure OpenAI 사용 시 배치 처리
+        if embedding_provider == "azure_openai" and self.azure_openai_service.is_available():
+            return await self._generate_embeddings_azure_openai(chunks, document_type, embedding_model)
+        
+        # Ollama 사용 (기본값)
         for i, chunk in enumerate(chunks):
             try:
+                # Document 객체 검증
+                if not isinstance(chunk, Document):
+                    logger.error(f"청크 {i}가 Document 객체가 아닙니다: {type(chunk)}")
+                    embeddings.append([0.0] * 384)
+                    continue
+                
+                # 빈 내용 검증
+                if not chunk.page_content or not chunk.page_content.strip():
+                    logger.warning(f"청크 {i}의 내용이 비어있습니다")
+                    embeddings.append([0.0] * 384)
+                    continue
+                
                 # 문서 유형별 프롬프트 전처리
                 prompt = self._preprocess_prompt_by_document_type(chunk.page_content, document_type)
                 
@@ -735,15 +1113,65 @@ class FileUploadService:
         logger.info(f"임베딩 생성 완료: {len(embeddings)}개 임베딩")
         return np.array(embeddings, dtype=np.float32)
     
+    async def _generate_embeddings_azure_openai(self, chunks: List[Document], document_type: str, embedding_model: str = None) -> np.ndarray:
+        """Azure OpenAI를 사용한 임베딩 생성 (배치 처리)"""
+        try:
+            # 텍스트 추출 및 전처리
+            texts = []
+            valid_chunks = []
+            
+            for i, chunk in enumerate(chunks):
+                # Document 객체 검증
+                if not isinstance(chunk, Document):
+                    logger.error(f"청크 {i}가 Document 객체가 아닙니다: {type(chunk)}")
+                    continue
+                
+                # 빈 내용 검증
+                if not chunk.page_content or not chunk.page_content.strip():
+                    logger.warning(f"청크 {i}의 내용이 비어있습니다")
+                    continue
+                
+                # 문서 유형별 프롬프트 전처리
+                prompt = self._preprocess_prompt_by_document_type(chunk.page_content, document_type)
+                texts.append(prompt)
+                valid_chunks.append(chunk)
+            
+            if not texts:
+                logger.warning("처리할 텍스트가 없습니다.")
+                return np.array([], dtype=np.float32)
+            
+            # Azure OpenAI 배치 임베딩 생성
+            embeddings = self.azure_openai_service.create_embeddings_batch(texts, embedding_model)
+            
+            # 결과 검증 및 패딩
+            result_embeddings = []
+            for i, embedding in enumerate(embeddings):
+                if embedding and len(embedding) > 0:
+                    result_embeddings.append(embedding)
+                else:
+                    logger.warning(f"청크 {i}의 임베딩이 비어있습니다")
+                    # 기본 차원으로 0 벡터 생성
+                    default_dim = 1536 if embedding_model == "text-embedding-3-large" else 3072
+                    result_embeddings.append([0.0] * default_dim)
+            
+            logger.info(f"Azure OpenAI 임베딩 생성 완료: {len(result_embeddings)}개 임베딩")
+            return np.array(result_embeddings, dtype=np.float32)
+            
+        except Exception as e:
+            logger.error(f"Azure OpenAI 임베딩 생성 오류: {str(e)}")
+            # 오류 시 기본 차원으로 0 벡터 반환
+            default_dim = 1536 if embedding_model == "text-embedding-3-large" else 3072
+            return np.array([[0.0] * default_dim] * len(chunks), dtype=np.float32)
+    
     def _preprocess_prompt_by_document_type(self, content: str, document_type: str) -> str:
         """문서 유형별 프롬프트 전처리"""
-        if document_type == DocumentType.RFP.value:
+        if document_type == DocumentType.RFP:
             # RFP는 요구사항 정보 강조
             return f"제안요청서 내용: {content}"
-        elif document_type == DocumentType.LEGAL.value:
+        elif document_type == DocumentType.LEGAL:
             # LEGAL은 법령 정보 강조
             return f"법령/규정 내용: {content}"
-        elif document_type == DocumentType.TECHNICAL.value:
+        elif document_type == DocumentType.TECHNICAL:
             # TECHNICAL은 기술 정보 강조
             return f"기술 문서 내용: {content}"
         else:

@@ -102,8 +102,13 @@ async def root():
 
 # 파일 업로드 엔드포인트
 @api_router.post("/upload")
-async def upload_file(file: UploadFile = File(...), document_type: str = Form("general")):
-    """PDF 파일 업로드 및 임베딩"""
+async def upload_file(
+    file: UploadFile = File(...), 
+    document_type: str = Form("general"),
+    embedding_provider: str = Form("ollama"),
+    embedding_model: str = Form(None)
+):
+    """PDF 파일 업로드 및 임베딩 (임베딩 제공자 선택 가능)"""
     try:
         # 파일명 확인
         if not file.filename:
@@ -118,18 +123,30 @@ async def upload_file(file: UploadFile = File(...), document_type: str = Form("g
         if len(file_content) > 10 * 1024 * 1024:  # 10MB
             raise HTTPException(status_code=400, detail="파일 크기는 10MB를 초과할 수 없습니다.")
         
+        # 임베딩 제공자 검증
+        valid_providers = ["ollama", "azure_openai"]
+        if embedding_provider not in valid_providers:
+            raise HTTPException(status_code=400, detail=f"지원하지 않는 임베딩 제공자입니다. 지원: {valid_providers}")
+        
         # 파일 저장
         file_path = UPLOAD_DIR / file.filename
         with open(file_path, "wb") as buffer:
             buffer.write(file_content)
         
-        # 파일 처리 및 임베딩 (문서 유형 포함)
-        result = await file_upload_service.process_file(file_path, document_type)
+        # 파일 처리 및 임베딩 (임베딩 제공자 포함)
+        result = await file_upload_service.process_file(
+            file_path, 
+            document_type, 
+            embedding_provider, 
+            embedding_model
+        )
         
         return {
             "message": "파일 업로드 및 임베딩 완료",
             "filename": file.filename,
             "document_type": document_type,
+            "embedding_provider": embedding_provider,
+            "embedding_model": embedding_model,
             "chunks_count": result["chunks_count"],
             "processing_time": result["processing_time"]
         }
@@ -162,6 +179,7 @@ async def get_llm_models():
                 "name": "로컬 Ollama",
                 "model": settings.llm_model,
                 "type": "local",
+                "provider": "ollama",
                 "description": "내부망 로컬 Ollama 서버",
                 "base_url": settings.ollama_base_url
             },
@@ -170,14 +188,182 @@ async def get_llm_models():
                 "name": "Google Gemini",
                 "model": settings.external_llm_model,
                 "type": "external",
+                "provider": "gemini",
                 "description": "외부 Google Gemini API",
                 "api_url": settings.external_llm_api_url
             }
         ]
+        
+        # Azure OpenAI 모델 추가 (사용 가능한 경우)
+        if settings.aoai_endpoint and settings.aoai_api_key:
+            azure_models = [
+                {
+                    "id": "azure_gpt4o",
+                    "name": "Azure OpenAI GPT-4o",
+                    "model": settings.aoai_deploy_gpt4o,
+                    "type": "cloud",
+                    "provider": "azure_openai",
+                    "description": "Azure OpenAI GPT-4o 모델 (설정됨)",
+                    "available": file_upload_service.azure_openai_service.is_available()
+                },
+                {
+                    "id": "azure_gpt4o_mini",
+                    "name": "Azure OpenAI GPT-4o Mini",
+                    "model": settings.aoai_deploy_gpt4o_mini,
+                    "type": "cloud",
+                    "provider": "azure_openai",
+                    "description": "Azure OpenAI GPT-4o Mini 모델 (설정됨)",
+                    "available": file_upload_service.azure_openai_service.is_available()
+                }
+            ]
+            models.extend(azure_models)
+        else:
+            # 설정이 없어도 모델 목록에 표시 (사용 불가 상태)
+            azure_models = [
+                {
+                    "id": "azure_gpt4o",
+                    "name": "Azure OpenAI GPT-4o",
+                    "model": "gpt-4o",
+                    "type": "cloud",
+                    "provider": "azure_openai",
+                    "description": "Azure OpenAI GPT-4o 모델 (설정 필요)",
+                    "available": False
+                },
+                {
+                    "id": "azure_gpt4o_mini",
+                    "name": "Azure OpenAI GPT-4o Mini",
+                    "model": "gpt-4o-mini",
+                    "type": "cloud",
+                    "provider": "azure_openai",
+                    "description": "Azure OpenAI GPT-4o Mini 모델 (설정 필요)",
+                    "available": False
+                }
+            ]
+            models.extend(azure_models)
+        
         return {"llm_models": models}
     except Exception as e:
         logger.error(f"LLM 모델 목록 조회 오류: {str(e)}")
         raise HTTPException(status_code=500, detail=str(e))
+
+# 임베딩 모델 목록 조회 엔드포인트
+@api_router.get("/embedding-models")
+async def get_embedding_models():
+    """사용 가능한 임베딩 모델 목록 반환"""
+    try:
+        models = [
+            {
+                "id": "ollama",
+                "name": "로컬 Ollama",
+                "model": settings.embedding_model,
+                "type": "local",
+                "provider": "ollama",
+                "description": "내부망 로컬 Ollama 서버",
+                "base_url": settings.ollama_base_url
+            }
+        ]
+        
+        # Azure OpenAI 모델 추가 (설정이 있으면 포함)
+        if settings.aoai_endpoint and settings.aoai_api_key:
+            azure_models = [
+                {
+                    "id": "azure_embed_3_large",
+                    "name": "Azure OpenAI Embedding 3 Large",
+                    "model": settings.aoai_deploy_embed_3_large,
+                    "type": "cloud",
+                    "provider": "azure_openai",
+                    "description": "Azure OpenAI Embedding 3 Large 모델 (설정됨)",
+                    "dimensions": 3072,
+                    "available": file_upload_service.azure_openai_service.is_available()
+                },
+                {
+                    "id": "azure_embed_3_small",
+                    "name": "Azure OpenAI Embedding 3 Small",
+                    "model": settings.aoai_deploy_embed_3_small,
+                    "type": "cloud",
+                    "provider": "azure_openai",
+                    "description": "Azure OpenAI Embedding 3 Small 모델 (설정됨)",
+                    "dimensions": 1536,
+                    "available": file_upload_service.azure_openai_service.is_available()
+                },
+                {
+                    "id": "azure_embed_ada",
+                    "name": "Azure OpenAI Ada Embedding",
+                    "model": settings.aoai_deploy_embed_ada,
+                    "type": "cloud",
+                    "provider": "azure_openai",
+                    "description": "Azure OpenAI Ada Embedding 모델 (설정됨)",
+                    "dimensions": 1536,
+                    "available": file_upload_service.azure_openai_service.is_available()
+                }
+            ]
+            models.extend(azure_models)
+        else:
+            # 설정이 없어도 모델 목록에 표시 (사용 불가 상태)
+            azure_models = [
+                {
+                    "id": "azure_embed_3_large",
+                    "name": "Azure OpenAI Embedding 3 Large",
+                    "model": "text-embedding-3-large",
+                    "type": "cloud",
+                    "provider": "azure_openai",
+                    "description": "Azure OpenAI Embedding 3 Large 모델 (설정 필요)",
+                    "dimensions": 3072,
+                    "available": False
+                },
+                {
+                    "id": "azure_embed_3_small",
+                    "name": "Azure OpenAI Embedding 3 Small",
+                    "model": "text-embedding-3-small",
+                    "type": "cloud",
+                    "provider": "azure_openai",
+                    "description": "Azure OpenAI Embedding 3 Small 모델 (설정 필요)",
+                    "dimensions": 1536,
+                    "available": False
+                },
+                {
+                    "id": "azure_embed_ada",
+                    "name": "Azure OpenAI Ada Embedding",
+                    "model": "text-embedding-ada-002",
+                    "type": "cloud",
+                    "provider": "azure_openai",
+                    "description": "Azure OpenAI Ada Embedding 모델 (설정 필요)",
+                    "dimensions": 1536,
+                    "available": False
+                }
+            ]
+            models.extend(azure_models)
+        
+        return {"embedding_models": models}
+    except Exception as e:
+        logger.error(f"임베딩 모델 목록 조회 오류: {str(e)}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+# Azure OpenAI 연결 테스트 엔드포인트
+@api_router.get("/azure-openai/test")
+async def test_azure_openai_connection():
+    """Azure OpenAI 연결 테스트"""
+    try:
+        is_available = file_upload_service.azure_openai_service.is_available()
+        test_result = file_upload_service.azure_openai_service.test_connection()
+        
+        return {
+            "is_available": is_available,
+            "test_result": test_result,
+            "endpoint": settings.aoai_endpoint,
+            "api_key_set": bool(settings.aoai_api_key),
+            "api_version": settings.aoai_api_version
+        }
+    except Exception as e:
+        logger.error(f"Azure OpenAI 연결 테스트 오류: {str(e)}")
+        return {
+            "is_available": False,
+            "test_result": False,
+            "error": str(e),
+            "endpoint": settings.aoai_endpoint,
+            "api_key_set": bool(settings.aoai_api_key),
+            "api_version": settings.aoai_api_version
+        }
 
 # 임베딩 전략 조회 엔드포인트
 @api_router.get("/embedding-strategies/{document_type}")
@@ -199,6 +385,17 @@ async def get_all_embedding_strategies():
         return {"embedding_strategies": strategies}
     except Exception as e:
         logger.error(f"모든 임베딩 전략 조회 오류: {str(e)}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+# 임베딩 전략 저장 엔드포인트
+@api_router.put("/embedding-strategies/{document_type}")
+async def update_embedding_strategy(document_type: str, strategy: Dict[str, Any]):
+    """특정 문서 유형의 임베딩 전략 업데이트"""
+    try:
+        updated_strategy = file_upload_service.update_embedding_strategy(document_type, strategy)
+        return {"message": "임베딩 전략이 업데이트되었습니다.", "strategy": updated_strategy}
+    except Exception as e:
+        logger.error(f"임베딩 전략 업데이트 오류: {str(e)}")
         raise HTTPException(status_code=500, detail=str(e))
 
 # 커스텀 임베딩 전략으로 파일 업로드 엔드포인트
@@ -428,7 +625,7 @@ async def get_files():
 # 파일 청크 목록 조회 엔드포인트
 @api_router.get("/file-chunks")
 async def get_file_chunks(filename: str = Query(...)):
-    """특정 파일의 청크 리스트 반환"""
+    """특정 파일의 청크 리스트 반환 (메타데이터 포함)"""
     try:
         file_stem = Path(filename).stem
         metadata_file = VECTOR_INDEX_DIR / f"{file_stem}_metadata.json"
@@ -441,10 +638,48 @@ async def get_file_chunks(filename: str = Query(...)):
         
         chunks = metadata.get('chunks', [])
         
+        # 청크 정보를 더 상세히 구성
+        detailed_chunks = []
+        for i, chunk in enumerate(chunks):
+            chunk_metadata = chunk.get('metadata', {})
+            
+            # 메타데이터에서 주요 정보 추출
+            detailed_chunk = {
+                "chunk_id": chunk.get("chunk_id", f"chunk_{i}"),
+                "content": chunk.get("content", ""),
+                "chunk_type": chunk.get("chunk_type", "text"),
+                "metadata": chunk_metadata,
+                # 주요 메타데이터 필드들을 별도로 추출
+                "article_number": chunk_metadata.get("article_number", ""),
+                "article_title": chunk_metadata.get("article_title", ""),
+                "paragraph_symbol": chunk_metadata.get("paragraph_symbol", ""),
+                "requirement_id": chunk_metadata.get("requirement_id", ""),
+                "page_number": chunk_metadata.get("page_number", ""),
+                "chunk_index": chunk_metadata.get("chunk_index", i),
+                "keywords": chunk_metadata.get("keywords", []),
+                "legal_patterns": chunk_metadata.get("legal_patterns", []),
+                "content_type": chunk_metadata.get("content_type", ""),
+                "special_patterns": chunk_metadata.get("special_patterns", []),
+                "image_id": chunk_metadata.get("image_id", ""),
+                "image_type": chunk_metadata.get("image_type", ""),
+                "base64_data": chunk_metadata.get("base64_data", ""),
+                "document_type": chunk_metadata.get("document_type", ""),
+                "processing_info": {
+                    "chunk_size": len(chunk.get("content", "")),
+                    "has_metadata": bool(chunk_metadata),
+                    "metadata_keys": list(chunk_metadata.keys()) if chunk_metadata else []
+                }
+            }
+            detailed_chunks.append(detailed_chunk)
+        
         return {
             "filename": filename,
             "chunks_count": len(chunks),
-            "chunks": chunks
+            "document_type": metadata.get("document_type", "general"),
+            "embedding_strategy": metadata.get("embedding_strategy", {}),
+            "processing_date": metadata.get("processing_date", ""),
+            "images_count": metadata.get("images_count", 0),
+            "chunks": detailed_chunks
         }
     
     except Exception as e:

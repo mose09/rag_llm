@@ -12,6 +12,7 @@ from pathlib import Path
 import time
 import logging
 from datetime import datetime
+import numpy as np
 
 # 서비스 모듈 임포트
 from services.file_upload_service import FileUploadService
@@ -56,6 +57,11 @@ image_processing_service = ImageProcessingService()
 class QARequest(BaseModel):
     question: str
     model_id: Optional[str] = "local_ollama"
+
+class CategorySearchRequest(BaseModel):
+    question: str
+    category: Optional[str] = None
+    legal_subtype: Optional[str] = None
     
 class FileChunksRequest(BaseModel):
     filename: str
@@ -148,7 +154,9 @@ async def upload_file(
             "embedding_provider": embedding_provider,
             "embedding_model": embedding_model,
             "chunks_count": result["chunks_count"],
-            "processing_time": result["processing_time"]
+            "processing_time": result["processing_time"],
+            "legal_subtype": result.get("legal_subtype"),
+            "law_name": result.get("law_name")
         }
     
     except HTTPException:
@@ -488,6 +496,40 @@ async def qa_post(request: QARequest):
     except Exception as e:
         logger.error(f"질의응답 오류: {str(e)}")
         raise HTTPException(status_code=500, detail=str(e))
+
+@api_router.post("/qa/category")
+async def qa_category_post(request: CategorySearchRequest):
+    """카테고리별 질의응답 처리"""
+    try:
+        logger.info(f"카테고리별 질의응답 처리 시작: {request.question[:50]}... (카테고리: {request.category}, 법률유형: {request.legal_subtype})")
+        
+        # 카테고리별 검색
+        search_results = await qa_service.search_by_category(
+            request.question, 
+            request.category, 
+            request.legal_subtype
+        )
+        
+        # 컨텍스트 구성
+        context = qa_service._build_context(search_results)
+        
+        # LLM 응답 생성 (기본 모델 사용)
+        answer = await qa_service._query_llm(request.question, context, "local_ollama")
+        
+        result = {
+            "answer": answer,
+            "source_documents": qa_service._prepare_source_documents(search_results),
+            "search_results": search_results,
+            "category": request.category,
+            "legal_subtype": request.legal_subtype
+        }
+        
+        logger.info(f"카테고리별 질의응답 처리 완료: {len(search_results)}개 결과")
+        return result
+        
+    except Exception as e:
+        logger.error(f"카테고리별 질의응답 처리 오류: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"카테고리별 질의응답 처리 중 오류가 발생했습니다: {str(e)}")
 
 # 멀티 에이전트 질의응답 엔드포인트 (POST)
 # 문서별 에이전트 질의응답 엔드포인트 (POST)

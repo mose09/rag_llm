@@ -15,6 +15,7 @@ from langchain.schema.runnable import RunnablePassthrough
 from .file_upload_service import FileUploadService
 from .image_processing_service import ImageProcessingService
 from .external_llm_service import ExternalLLMService
+from .azure_openai_service import AzureOpenAIService
 from config.settings import settings
 
 logger = logging.getLogger(__name__)
@@ -41,6 +42,7 @@ class MultiAgentQAService:
         self.file_upload_service = FileUploadService()
         self.image_processing_service = ImageProcessingService()
         self._external_llm_service = None
+        self._azure_openai_service = None
         self.vector_index_dir = settings.vector_index_dir
         
         # Ollama 설정
@@ -99,6 +101,13 @@ class MultiAgentQAService:
         if self._external_llm_service is None:
             self._external_llm_service = ExternalLLMService()
         return self._external_llm_service
+    
+    @property
+    def azure_openai_service(self):
+        """지연 초기화된 AzureOpenAIService"""
+        if self._azure_openai_service is None:
+            self._azure_openai_service = AzureOpenAIService()
+        return self._azure_openai_service
     
     def _get_cache_key(self, key: str) -> str:
         """캐시 키 생성"""
@@ -372,15 +381,16 @@ class MultiAgentQAService:
             # 질문 유형별 답변 생성
             analysis_result = state["agent_results"].get("document_analysis", {})
             question_type = analysis_result.get("question_type", "general")
+            model_id = state["metadata"].get("model_id", "local_ollama")
             
             if question_type == "requirement_specific":
-                answer = await self._generate_requirement_answer(question, context_docs, reasoning_results)
+                answer = await self._generate_requirement_answer(question, context_docs, reasoning_results, model_id)
             elif question_type == "technical":
-                answer = await self._generate_technical_answer(question, context_docs, reasoning_results)
+                answer = await self._generate_technical_answer(question, context_docs, reasoning_results, model_id)
             elif question_type == "comparison":
-                answer = await self._generate_comparison_answer(question, context_docs, reasoning_results)
+                answer = await self._generate_comparison_answer(question, context_docs, reasoning_results, model_id)
             else:
-                answer = await self._generate_general_answer(question, context_docs, reasoning_results)
+                answer = await self._generate_general_answer(question, context_docs, reasoning_results, model_id)
             
             state["draft_answer"] = answer
             
@@ -736,7 +746,7 @@ class MultiAgentQAService:
         
         return total_relevance / len(context_docs)
     
-    async def _generate_requirement_answer(self, question: str, context_docs: List[Document], reasoning_results: Dict[str, Any]) -> str:
+    async def _generate_requirement_answer(self, question: str, context_docs: List[Document], reasoning_results: Dict[str, Any], model_id: str = "local_ollama") -> str:
         """요구사항 특화 답변 생성"""
         try:
             context_text = "\n".join([doc.page_content for doc in context_docs])
@@ -753,13 +763,13 @@ class MultiAgentQAService:
             - 형식은 마크다운으로 작성
             """
             
-            return await self._call_llm(prompt)
+            return await self._call_llm(prompt, model_id)
             
         except Exception as e:
             logger.error(f"요구사항 답변 생성 오류: {str(e)}")
             return "요구사항 답변 생성 중 오류가 발생했습니다."
     
-    async def _generate_technical_answer(self, question: str, context_docs: List[Document], reasoning_results: Dict[str, Any]) -> str:
+    async def _generate_technical_answer(self, question: str, context_docs: List[Document], reasoning_results: Dict[str, Any], model_id: str = "local_ollama") -> str:
         """기술적 답변 생성"""
         try:
             context_text = "\n".join([doc.page_content for doc in context_docs])
@@ -776,13 +786,13 @@ class MultiAgentQAService:
             - 형식은 마크다운으로 작성
             """
             
-            return await self._call_llm(prompt)
+            return await self._call_llm(prompt, model_id)
             
         except Exception as e:
             logger.error(f"기술적 답변 생성 오류: {str(e)}")
             return "기술적 답변 생성 중 오류가 발생했습니다."
     
-    async def _generate_comparison_answer(self, question: str, context_docs: List[Document], reasoning_results: Dict[str, Any]) -> str:
+    async def _generate_comparison_answer(self, question: str, context_docs: List[Document], reasoning_results: Dict[str, Any], model_id: str = "local_ollama") -> str:
         """비교 답변 생성"""
         try:
             context_text = "\n".join([doc.page_content for doc in context_docs])
@@ -799,13 +809,13 @@ class MultiAgentQAService:
             - 형식은 마크다운으로 작성
             """
             
-            return await self._call_llm(prompt)
+            return await self._call_llm(prompt, model_id)
             
         except Exception as e:
             logger.error(f"비교 답변 생성 오류: {str(e)}")
             return "비교 답변 생성 중 오류가 발생했습니다."
     
-    async def _generate_general_answer(self, question: str, context_docs: List[Document], reasoning_results: Dict[str, Any]) -> str:
+    async def _generate_general_answer(self, question: str, context_docs: List[Document], reasoning_results: Dict[str, Any], model_id: str = "local_ollama") -> str:
         """일반적 답변 생성"""
         try:
             context_text = "\n".join([doc.page_content for doc in context_docs])
@@ -821,7 +831,7 @@ class MultiAgentQAService:
             - 형식은 마크다운으로 작성
             """
             
-            return await self._call_llm(prompt)
+            return await self._call_llm(prompt, model_id)
             
         except Exception as e:
             logger.error(f"일반적 답변 생성 오류: {str(e)}")
@@ -970,8 +980,32 @@ class MultiAgentQAService:
         if cached_result:
             return cached_result
         
+        # Azure OpenAI 모델 선택
+        if model_id.startswith("azure_"):
+            if self.azure_openai_service.is_available():
+                logger.info(f"Azure OpenAI LLM 사용: {model_id}")
+                try:
+                    # 모델 ID에 따라 실제 모델명 결정
+                    if model_id == "azure_gpt4o":
+                        model_name = settings.aoai_deploy_gpt4o
+                    elif model_id == "azure_gpt4o_mini":
+                        model_name = settings.aoai_deploy_gpt4o_mini
+                    else:
+                        model_name = settings.aoai_deploy_gpt4o  # 기본값
+                    
+                    result = self.azure_openai_service.create_completion(prompt, model_name)
+                    self._set_cache(cache_key, result)
+                    return result
+                except Exception as e:
+                    logger.error(f"Azure OpenAI LLM 오류: {str(e)}")
+                    logger.warning("Azure OpenAI를 사용할 수 없어 로컬 Ollama로 폴백")
+                    model_id = "local_ollama"
+            else:
+                logger.warning("Azure OpenAI 서비스를 사용할 수 없어 로컬 Ollama로 폴백")
+                model_id = "local_ollama"
+        
         # 외부 LLM 모델 선택
-        if model_id == "external_gemini":
+        elif model_id == "external_gemini":
             if self.external_llm_service.is_available():
                 logger.info("외부 Gemini LLM 사용")
                 result = await self.external_llm_service.generate_response(prompt)

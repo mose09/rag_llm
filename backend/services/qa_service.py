@@ -52,6 +52,7 @@ class QAService:
             r'(\d+)\s*조',       # 1조
             r'Article\s*(\d+)',  # Article 1
             r'조문\s*(\d+)',     # 조문1
+            r'제(\d+)조',        # 제1조 (공백 없음)
         ]
         
         # 한글/영문 단어 추출 패턴
@@ -60,6 +61,20 @@ class QAService:
         
         # 문서별 에이전트 초기화 (지연 초기화)
         self._document_agents_initialized = False
+        
+        # 카테고리별 검색 지원
+        self.legal_document_types = {
+            "civil_code": "민법",
+            "commercial_code": "상법", 
+            "criminal_code": "형법",
+            "civil_procedure": "민사소송법",
+            "criminal_procedure": "형사소송법",
+            "administrative": "행정법",
+            "labor": "노동법",
+            "tax": "세법",
+            "constitution": "헌법",
+            "other": "기타 법률"
+        }
     
     @property
     def file_upload_service(self):
@@ -120,6 +135,93 @@ class QAService:
                 # 초기화 실패 시에도 마킹하여 무한 재시도 방지
                 self._document_agents_initialized = True
         
+    async def search_by_category(self, question: str, category: str = None, legal_subtype: str = None) -> List[Dict[str, Any]]:
+        """카테고리별 검색"""
+        try:
+            results = []
+            
+            # 카테고리별 폴더 검색
+            if category and legal_subtype:
+                # 법률 문서 세부 분류 검색
+                search_dir = self.vector_index_dir / "legal" / legal_subtype
+                logger.info(f"법률 문서 세부 분류 검색: {legal_subtype}")
+            elif category:
+                # 일반 문서 유형별 검색
+                search_dir = self.vector_index_dir / category
+                logger.info(f"문서 유형별 검색: {category}")
+            else:
+                # 전체 검색
+                search_dir = self.vector_index_dir
+                logger.info("전체 문서 검색")
+            
+            if not search_dir.exists():
+                logger.warning(f"검색 디렉토리가 존재하지 않습니다: {search_dir}")
+                return []
+            
+            # 해당 폴더의 모든 인덱스 파일 검색
+            index_files = list(search_dir.glob("*_index.faiss"))
+            logger.info(f"검색할 인덱스 파일 수: {len(index_files)}")
+            
+            for index_file in index_files:
+                file_stem = index_file.stem.replace("_index", "")
+                chunks_file = search_dir / f"{file_stem}_chunks.json"
+                
+                if not chunks_file.exists():
+                    continue
+                
+                try:
+                    # FAISS 인덱스 로드
+                    index = faiss.read_index(str(index_file))
+                    
+                    # 청크 데이터 로드
+                    with open(chunks_file, 'r', encoding='utf-8') as f:
+                        chunks_data = json.load(f)
+                    
+                    # 쿼리 임베딩 생성
+                    response = requests.post(
+                        f"{self.ollama_base_url}/api/embeddings",
+                        json={
+                            "model": "nomic-embed-text",
+                            "prompt": question
+                        },
+                        timeout=120
+                    )
+                    
+                    if response.status_code == 200:
+                        query_embedding = np.array([response.json()["embedding"]], dtype=np.float32)
+                        
+                        # 유사도 검색
+                        distances, indices = index.search(query_embedding, min(5, len(chunks_data)))
+                        
+                        for i, (distance, idx) in enumerate(zip(distances[0], indices[0])):
+                            if idx < len(chunks_data):
+                                chunk = chunks_data[idx]
+                                results.append({
+                                    "filename": f"{file_stem}.pdf",
+                                    "chunk_id": chunk["metadata"].get("chunk_id", f"chunk_{idx}"),
+                                    "content": chunk["content"],
+                                    "metadata": chunk["metadata"],
+                                    "similarity_score": float(1 / (1 + distance)),
+                                    "search_type": "category_similarity",
+                                    "category": category,
+                                    "legal_subtype": legal_subtype,
+                                    "law_name": chunk["metadata"].get("law_name", "")  # 법률명 추가
+                                })
+                
+                except Exception as e:
+                    logger.error(f"인덱스 파일 {index_file} 검색 오류: {str(e)}")
+                    continue
+            
+            # 유사도 기준으로 정렬
+            results.sort(key=lambda x: x["similarity_score"], reverse=True)
+            
+            logger.info(f"카테고리별 검색 완료: {len(results)}개 결과")
+            return results[:10]
+            
+        except Exception as e:
+            logger.error(f"카테고리별 검색 오류: {str(e)}")
+            return []
+    
     async def process_question(self, question: str, model_id: str = "local_ollama") -> Dict[str, Any]:
         """질의응답 처리 (모델 선택 가능)"""
         try:
@@ -272,48 +374,87 @@ class QAService:
             return []
 
     def _normalize_article_number(self, value: str) -> str:
-        # '제 3 조(부칙)' 등도 '3'으로 변환
-        value = str(value).strip().replace(' ', '').replace('(', '').replace(')', '')
-        num = re.search(r'(\d+)', value)
-        return num.group(1) if num else value
+        # 조문번호 정규화 - 공백 제거 및 기본 형태로 변환
+        value = str(value).strip()
+        # "제 1 조" -> "제1조" 형태로 정규화
+        value = re.sub(r'제\s+(\d+)\s+조', r'제\1조', value)
+        return value
         
     async def _search_by_article_number(self, question: str) -> List[Dict[str, Any]]:
         try:
             results = []
             # 질문에서 조문번호 추출
             extracted_articles = []
+            logger.info(f"질문에서 조문번호 추출 시작: '{question}'")
+            
+            # 전체 매치를 찾아서 원본 형태로 추출
             for pattern in self.article_patterns:
-                matches = re.findall(pattern, question, re.IGNORECASE)
+                matches = re.finditer(pattern, question, re.IGNORECASE)
                 for match in matches:
-                    # 정규표현식이 group이면 tuple, 그냥 match면 str
-                    article_num = match if isinstance(match, str) else str(match)
-                    extracted_articles.append(article_num)
+                    # 전체 매치된 문자열을 사용 (예: "제1조")
+                    full_match = match.group(0)
+                    extracted_articles.append(full_match)
+                    logger.info(f"추출된 조문번호: {full_match}")
 
             if not extracted_articles:
                 logger.info("조문번호가 질문에서 발견되지 않음")
                 return []
 
-            logger.info(f"추출된 조문번호: {extracted_articles}")
+            logger.info(f"최종 추출된 조문번호: {extracted_articles}")
 
-            # 메타데이터 파일들에서 조문번호 검색
-            for metadata_file in self.vector_index_dir.glob("*_metadata.json"):
+            # 질문에서 법률명 추출
+            law_name_patterns = [
+                r'([가-힣]+법)(?=\(법률\))',  # 민법(법률), 상법(법률) 등
+                r'([가-힣]+법)',  # 민법, 상법, 형법 등
+            ]
+            
+            extracted_law_name = None
+            for pattern in law_name_patterns:
+                match = re.search(pattern, question)
+                if match:
+                    extracted_law_name = match.group(1)
+                    logger.info(f"질문에서 법률명 추출: {extracted_law_name}")
+                    break
+
+            # 메타데이터 파일들에서 조문번호 검색 (카테고리별 폴더 포함)
+            metadata_files = []
+            # 루트 폴더 검색
+            metadata_files.extend(list(self.vector_index_dir.glob("*_metadata.json")))
+            # 카테고리별 폴더 검색
+            for category_dir in self.vector_index_dir.iterdir():
+                if category_dir.is_dir():
+                    metadata_files.extend(list(category_dir.glob("*_metadata.json")))
+                    # 하위 폴더도 검색 (legal/civil_code 등)
+                    for sub_dir in category_dir.iterdir():
+                        if sub_dir.is_dir():
+                            metadata_files.extend(list(sub_dir.glob("*_metadata.json")))
+            
+            logger.info(f"검색할 메타데이터 파일 수: {len(metadata_files)}")
+            
+            for metadata_file in metadata_files:
                 try:
                     with open(metadata_file, 'r', encoding='utf-8') as f:
                         metadata = json.load(f)
 
                     for chunk in metadata.get("chunks", []):
                         meta = chunk.get("metadata", {})
+                        chunk_law_name = meta.get("law_name", "")
+                        
+                        # 법률명 필터링 (법률명이 지정된 경우)
+                        if extracted_law_name and chunk_law_name:
+                            if extracted_law_name != chunk_law_name:
+                                logger.info(f"법률명 불일치: 질문={extracted_law_name}, 청크={chunk_law_name}")
+                                continue
+                        
                         # 모든 조문번호 후보 key를 한꺼번에 체크
                         for article_num in extracted_articles:
-                            norm_article_num = self._normalize_article_number(article_num)
                             matched = False
                             # 후보 key 리스트
                             for k in ["article_number", "조문번호"]:
                                 meta_val = meta.get(k, "")
-                                norm_meta_val = self._normalize_article_number(meta_val)
-                                # 디버깅용 로그
-                                # print(f"[DEBUG] 질문: {norm_article_num}, 메타({k}): {norm_meta_val}, 원본문자열: {meta_val}")
-                                if norm_article_num and norm_meta_val and norm_article_num == norm_meta_val:
+                                # 정확한 문자열 매칭
+                                if article_num == meta_val:
+                                    logger.info(f"조문번호 정확 매칭 성공: {article_num} -> {meta_val} (파일: {metadata['filename']}, 청크: {chunk['chunk_id']}, 법률명: {chunk_law_name})")
                                     results.append({
                                         "filename": metadata["filename"],
                                         "chunk_id": chunk["chunk_id"],
@@ -322,7 +463,8 @@ class QAService:
                                         "search_type": "article_metadata",
                                         "article_number": article_num,
                                         "similarity_score": 1.0,
-                                        "match_source": f"metadata_{k}"
+                                        "match_source": f"metadata_{k}",
+                                        "law_name": chunk_law_name
                                     })
                                     matched = True
                                     break  # 한 번만 넣기
@@ -333,15 +475,14 @@ class QAService:
                         if not matched:
                             chunk_content = chunk.get("content", "")
                             for article_num in extracted_articles:
+                                # 정확한 조문번호 매칭을 위해 단어 경계 사용
                                 article_patterns_in_content = [
-                                    rf'제\s*{article_num}\s*조',
-                                    rf'조\s*{article_num}',
-                                    rf'{article_num}\s*조',
-                                    rf'Article\s*{article_num}',
-                                    rf'조문\s*{article_num}'
+                                    rf'\b{re.escape(article_num)}\b',
+                                    rf'\b제\s*{re.escape(article_num.replace("제", "").replace("조", ""))}\s*조\b',
                                 ]
                                 for content_pattern in article_patterns_in_content:
                                     if re.search(content_pattern, chunk_content, re.IGNORECASE):
+                                        logger.info(f"조문번호 내용 매칭 성공: {article_num} -> {chunk_content[:50]}... (파일: {metadata['filename']}, 청크: {chunk['chunk_id']})")
                                         results.append({
                                             "filename": metadata["filename"],
                                             "chunk_id": chunk["chunk_id"],
@@ -350,7 +491,8 @@ class QAService:
                                             "search_type": "article_content",
                                             "article_number": article_num,
                                             "similarity_score": 0.9,
-                                            "match_source": "content"
+                                            "match_source": "content",
+                                            "law_name": meta.get("law_name", "")  # 법률명 추가
                                         })
                                         break
                                 else:
@@ -375,6 +517,51 @@ class QAService:
                 x.get("match_source", "").startswith("metadata"),
                 x.get("similarity_score", 0)
             ), reverse=True)
+
+            # 법률명 필터링으로 결과가 없으면 fallback으로 조문번호만 검색
+            if not unique_results and extracted_law_name:
+                logger.info(f"법률명 필터링으로 결과 없음, fallback으로 조문번호만 검색: {extracted_articles}")
+                fallback_results = []
+                
+                for metadata_file in metadata_files:
+                    try:
+                        with open(metadata_file, 'r', encoding='utf-8') as f:
+                            metadata = json.load(f)
+
+                        for chunk in metadata.get("chunks", []):
+                            meta = chunk.get("metadata", {})
+                            
+                            for article_num in extracted_articles:
+                                for k in ["article_number", "조문번호"]:
+                                    meta_val = meta.get(k, "")
+                                    if article_num == meta_val:
+                                        logger.info(f"Fallback 조문번호 매칭: {article_num} -> {meta_val} (파일: {metadata['filename']})")
+                                        fallback_results.append({
+                                            "filename": metadata["filename"],
+                                            "chunk_id": chunk["chunk_id"],
+                                            "content": chunk["content"],
+                                            "metadata": chunk["metadata"],
+                                            "search_type": "article_fallback",
+                                            "article_number": article_num,
+                                            "similarity_score": 0.8,
+                                            "match_source": f"fallback_{k}",
+                                            "law_name": meta.get("law_name", "")
+                                        })
+                                        break
+                                else:
+                                    continue
+                                break
+                    except Exception as e:
+                        logger.warning(f"Fallback 검색 중 오류: {str(e)}")
+                        continue
+                
+                # Fallback 결과 중복 제거
+                seen_fallback = set()
+                for result in fallback_results:
+                    chunk_key = f"{result['filename']}_{result['chunk_id']}"
+                    if chunk_key not in seen_fallback:
+                        unique_results.append(result)
+                        seen_fallback.add(chunk_key)
 
             logger.info(f"조문번호 검색 완료: {len(unique_results)}개 결과")
             return unique_results[:10]

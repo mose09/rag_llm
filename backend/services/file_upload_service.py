@@ -34,6 +34,19 @@ class DocumentType:
     REPORT = "report"
     GENERAL = "general"
 
+class LegalDocumentType:
+    """법률 문서 세부 분류"""
+    CIVIL_CODE = "civil_code"  # 민법
+    COMMERCIAL_CODE = "commercial_code"  # 상법
+    CRIMINAL_CODE = "criminal_code"  # 형법
+    CIVIL_PROCEDURE = "civil_procedure"  # 민사소송법
+    CRIMINAL_PROCEDURE = "criminal_procedure"  # 형사소송법
+    ADMINISTRATIVE = "administrative"  # 행정법
+    LABOR = "labor"  # 노동법
+    TAX = "tax"  # 세법
+    CONSTITUTION = "constitution"  # 헌법
+    OTHER = "other"  # 기타 법률
+
 class FileUploadService:
     def __init__(self):
         self.upload_dir = settings.upload_dir
@@ -49,6 +62,37 @@ class FileUploadService:
         self._index_cache = {}
         self._chunks_cache = {}
         self.max_cache_size = 3
+        
+        # 법률 문서 분류 패턴
+        self.legal_document_patterns = {
+            LegalDocumentType.CIVIL_CODE: [
+                r'민법', r'민사', r'계약', r'소유권', r'상속', r'친족', r'채권', r'물권'
+            ],
+            LegalDocumentType.COMMERCIAL_CODE: [
+                r'상법', r'회사', r'주식', r'상행위', r'해상', r'보험', r'어음', r'수표'
+            ],
+            LegalDocumentType.CRIMINAL_CODE: [
+                r'형법', r'범죄', r'벌칙', r'죄', r'형사', r'범죄', r'처벌'
+            ],
+            LegalDocumentType.CIVIL_PROCEDURE: [
+                r'민사소송법', r'민사소송', r'소송절차', r'재판', r'집행'
+            ],
+            LegalDocumentType.CRIMINAL_PROCEDURE: [
+                r'형사소송법', r'형사소송', r'수사', r'기소', r'공판'
+            ],
+            LegalDocumentType.ADMINISTRATIVE: [
+                r'행정법', r'행정처분', r'행정심판', r'행정소송', r'행정기관'
+            ],
+            LegalDocumentType.LABOR: [
+                r'노동법', r'근로기준법', r'최저임금', r'산업안전', r'근로계약'
+            ],
+            LegalDocumentType.TAX: [
+                r'세법', r'소득세', r'부가가치세', r'법인세', r'세무', r'과세'
+            ],
+            LegalDocumentType.CONSTITUTION: [
+                r'헌법', r'기본권', r'국가기관', r'입법', r'사법', r'행정'
+            ]
+        }
         
         # 문서 유형별 임베딩 전략 설정 (고급 옵션 포함)
         self.document_embedding_strategies = {
@@ -240,6 +284,87 @@ class FileUploadService:
             "amendments": ["개정", "제정", "폐지", "신설"]
         }
     
+    def _extract_law_name_from_filename(self, filename: str) -> str:
+        """파일명에서 법률명 추출"""
+        try:
+            logger.info(f"법률명 추출 시작: {filename}")
+            # 파일명에서 법률명 패턴 찾기 (법률명(법률) 형태)
+            law_patterns = [
+                r'([가-힣]+법)(?=\(법률\))',  # 민법(법률), 상법(법률), 형법(법률) 등
+                r'([가-힣]+법)',  # 민법, 상법, 형법 등 (일반 형태)
+                r'([가-힣]+법률)',  # 민법률, 상법률 등
+                r'([가-힣]+법령)',  # 민법령, 상법령 등
+                r'([가-힣]+규정)',  # 민규정, 상규정 등
+            ]
+            
+            for i, pattern in enumerate(law_patterns):
+                match = re.search(pattern, filename)
+                logger.info(f"패턴 {i+1}: {pattern} -> {match}")
+                if match:
+                    law_name = match.group(1)
+                    logger.info(f"파일명에서 법률명 추출 성공: {filename} -> {law_name}")
+                    return law_name
+            
+            # 파일명에서 추출할 수 없는 경우 기본값
+            logger.info(f"파일명에서 법률명 추출 실패: {filename} -> 기본값")
+            return "기타법률"
+            
+        except Exception as e:
+            logger.error(f"법률명 추출 오류: {str(e)}")
+            return "기타법률"
+    
+    def _classify_legal_document(self, filename: str, content: str = "") -> str:
+        """법률 문서 세부 분류"""
+        try:
+            # 파일명과 내용을 모두 검사
+            text_to_analyze = f"{filename} {content[:1000]}"  # 파일명 + 내용 일부
+            
+            # 각 법률 유형별 점수 계산
+            scores = {}
+            for legal_type, patterns in self.legal_document_patterns.items():
+                score = 0
+                for pattern in patterns:
+                    matches = re.findall(pattern, text_to_analyze, re.IGNORECASE)
+                    score += len(matches)
+                scores[legal_type] = score
+            
+            # 가장 높은 점수의 법률 유형 반환
+            if scores:
+                best_match = max(scores.items(), key=lambda x: x[1])
+                if best_match[1] > 0:
+                    logger.info(f"법률 문서 분류: {filename} -> {best_match[0]} (점수: {best_match[1]})")
+                    return best_match[0]
+            
+            # 매칭되지 않으면 기타로 분류
+            logger.info(f"법률 문서 분류: {filename} -> {LegalDocumentType.OTHER}")
+            return LegalDocumentType.OTHER
+            
+        except Exception as e:
+            logger.error(f"법률 문서 분류 오류: {str(e)}")
+            return LegalDocumentType.OTHER
+    
+    def _create_category_folder(self, document_type: str, legal_subtype: str = None) -> Path:
+        """문서 유형별 폴더 생성"""
+        try:
+            # 기본 카테고리 폴더
+            if document_type == DocumentType.LEGAL and legal_subtype:
+                # 법률 문서는 세부 분류별로 폴더 생성
+                category_folder = self.vector_index_dir / "legal" / legal_subtype
+            else:
+                # 일반 문서는 문서 유형별로 폴더 생성
+                category_folder = self.vector_index_dir / document_type
+            
+            # 폴더 생성
+            category_folder.mkdir(parents=True, exist_ok=True)
+            logger.info(f"카테고리 폴더 생성: {category_folder}")
+            
+            return category_folder
+            
+        except Exception as e:
+            logger.error(f"카테고리 폴더 생성 오류: {str(e)}")
+            # 오류 시 기본 폴더 사용
+            return self.vector_index_dir
+    
     def get_document_types(self) -> List[Dict[str, str]]:
         """사용 가능한 문서 유형 목록 반환"""
         return [
@@ -311,39 +436,71 @@ class FileUploadService:
                 logger.warning("Azure OpenAI가 사용할 수 없습니다. Ollama로 대체합니다.")
                 embedding_provider = "ollama"
             
-            # 문서 유형별 임베딩 전략 로그
-            strategy = self.document_embedding_strategies[document_type]
-            logger.info(f"임베딩 전략: {strategy['description']}")
-            
             # 1. PDF 텍스트 추출
             extracted_text = self._extract_text_from_pdf(file_path)
             
-            # 2. 이미지 추출 및 OCR
+            # 2. 법률 문서 세부 분류 및 법률명 추출 (법률 문서인 경우)
+            legal_subtype = None
+            law_name = None
+            if document_type == DocumentType.LEGAL:
+                legal_subtype = self._classify_legal_document(file_path.name, extracted_text)
+                law_name = self._extract_law_name_from_filename(file_path.name)
+                logger.info(f"법률 문서 세부 분류: {legal_subtype}, 법률명: {law_name}")
+            
+            # 3. 유형별 폴더 구조 생성
+            category_folder = self._create_category_folder(document_type, legal_subtype)
+            
+            # 4. 이미지 추출 및 OCR
             images_data = await self.image_service.extract_images_from_pdf(file_path)
             
-            # 3. 문서 유형별 텍스트 분할
+            # 5. 문서 유형별 텍스트 분할
             # 파일명을 인스턴스 변수로 저장 (법령 청킹에서 사용)
             self._current_filename = file_path.name
             chunks = self._split_text_by_document_type(extracted_text, document_type)
+            # 분할 결과가 비어있는 경우 폴백 분할 수행
+            if not chunks and extracted_text and extracted_text.strip():
+                logger.warning("텍스트 분할 결과가 비어있습니다. 폴백 분할을 수행합니다.")
+                chunks = self._fallback_text_split(extracted_text)
             
-            # 4. 이미지 청크 추가
+            # 6. 이미지 청크 추가
             image_chunks = self._create_image_chunks(images_data)
             chunks.extend(image_chunks)
+            # 텍스트/이미지 모두 비어있는 경우 최소 1개 플레이스홀더 청크 생성
+            if not chunks:
+                logger.warning("생성된 청크가 없습니다. 플레이스홀더 청크를 생성합니다.")
+                placeholder_text = extracted_text if extracted_text and extracted_text.strip() else "빈 문서"
+                chunks = [Document(
+                    page_content=placeholder_text,
+                    metadata={
+                        "chunk_id": "placeholder_0",
+                        "chunk_type": "text",
+                        "document_type": document_type,
+                        "chunk_index": 0,
+                        "chunk_size": len(placeholder_text),
+                        "splitting_method": "placeholder",
+                        "regex_based": False
+                    }
+                )]
             
-            # 5. 임베딩 생성 (선택된 제공자 사용)
+            # 7. 임베딩 생성 (선택된 제공자 사용)
             embeddings = await self._generate_embeddings(chunks, document_type, embedding_provider, embedding_model)
             
-            # 6. FAISS 인덱스 생성 및 저장
-            await self._create_and_save_faiss_index(file_path, chunks, embeddings)
+            # 6. FAISS 인덱스 생성 및 저장 (카테고리별)
+            await self._create_and_save_faiss_index(file_path, chunks, embeddings, category_folder)
             
             # 7. 메타데이터 저장
+            # 문서 유형별 임베딩 전략 정보 가져오기
+            strategy_info = self.document_embedding_strategies.get(document_type, {})
+            
             metadata = {
                 "filename": file_path.name,
                 "document_type": document_type,
-                "embedding_strategy": strategy,
+                "embedding_strategy": strategy_info,
                 "processing_date": datetime.now().isoformat(),
                 "chunks_count": len(chunks),
                 "images_count": len(images_data),
+                "legal_subtype": legal_subtype if document_type == DocumentType.LEGAL else None,
+                "law_name": law_name if document_type == DocumentType.LEGAL else None,
                 "chunks": [
                     {
                         "chunk_id": chunk.metadata.get("chunk_id", f"chunk_{i}"),
@@ -355,7 +512,7 @@ class FileUploadService:
                 ]
             }
             
-            metadata_file = self.vector_index_dir / f"{file_path.stem}_metadata.json"
+            metadata_file = category_folder / f"{file_path.stem}_metadata.json"
             with open(metadata_file, 'w', encoding='utf-8') as f:
                 json.dump(metadata, f, ensure_ascii=False, indent=2)
             
@@ -367,7 +524,9 @@ class FileUploadService:
                 "chunks_count": len(chunks),
                 "processing_time": processing_time,
                 "images_count": len(images_data),
-                "embedding_strategy": strategy["description"]
+                "embedding_strategy": strategy_info.get("description", "기본 전략"),
+                "legal_subtype": legal_subtype if document_type == DocumentType.LEGAL else None,
+                "law_name": law_name if document_type == DocumentType.LEGAL else None
             }
             
         except Exception as e:
@@ -881,10 +1040,14 @@ class FileUploadService:
         # 파일명 추출 (process_file에서 전달받은 파일명 사용)
         filename = getattr(self, '_current_filename', 'unknown.pdf')
         
+        # 법률명 추출
+        law_name = self._extract_law_name_from_filename(filename)
+        
         metadata = {
             "text": chunk_data["text"],
             "page": 1,  # 기본값, 필요시 수정 가능
             "filename": filename,
+            "law_name": law_name,  # 법률명 추가
             "조문번호": chunk_data["meta"]["조문번호"],
             "조문제목": chunk_data["meta"]["조문제목"],
             "편": chunk_data["meta"]["편"],
@@ -1178,8 +1341,8 @@ class FileUploadService:
             # 일반 문서는 내용 그대로 사용
             return content
     
-    async def _create_and_save_faiss_index(self, file_path: Path, chunks: List[Document], embeddings: np.ndarray):
-        """FAISS 인덱스 생성 및 저장"""
+    async def _create_and_save_faiss_index(self, file_path: Path, chunks: List[Document], embeddings: np.ndarray, category_folder: Path = None):
+        """FAISS 인덱스 생성 및 저장 (카테고리별)"""
         try:
             # 임베딩 차원 확인
             if embeddings.size == 0:
@@ -1192,11 +1355,15 @@ class FileUploadService:
             index = faiss.IndexFlatL2(dimension)
             index.add(embeddings)
             
-            # 인덱스 저장
-            index_file = self.vector_index_dir / f"{file_path.stem}_index.faiss"
+            # 카테고리 폴더가 지정되지 않으면 기본 폴더 사용
+            if category_folder is None:
+                category_folder = self.vector_index_dir
+            
+            # 인덱스 저장 (카테고리별 폴더에)
+            index_file = category_folder / f"{file_path.stem}_index.faiss"
             faiss.write_index(index, str(index_file))
             
-            # 청크 데이터 저장
+            # 청크 데이터 저장 (카테고리별 폴더에)
             chunks_data = []
             for i, chunk in enumerate(chunks):
                 chunks_data.append({
@@ -1205,7 +1372,7 @@ class FileUploadService:
                     "metadata": chunk.metadata
                 })
             
-            chunks_file = self.vector_index_dir / f"{file_path.stem}_chunks.json"
+            chunks_file = category_folder / f"{file_path.stem}_chunks.json"
             with open(chunks_file, 'w', encoding='utf-8') as f:
                 json.dump(chunks_data, f, ensure_ascii=False, indent=2)
             

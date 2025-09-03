@@ -451,31 +451,45 @@ class DocumentAgentManager:
         """업로드된 파일 목록 조회"""
         try:
             files = []
-            upload_dir = Path("uploads")
+            vector_index_dir = Path("vector_index")
             
-            if not upload_dir.exists():
+            if not vector_index_dir.exists():
                 return files
             
-            for file_path in upload_dir.glob("*.pdf"):
+            # vector_index 디렉토리에서 메타데이터 파일들을 재귀적으로 검색
+            for metadata_file in vector_index_dir.rglob("*_metadata.json"):
                 try:
-                    stat = file_path.stat()
+                    with open(metadata_file, 'r', encoding='utf-8') as f:
+                        metadata = json.load(f)
                     
-                    # 메타데이터 파일 조회
-                    metadata_file = Path(f"vector_index/{file_path.stem}_metadata.json")
-                    if metadata_file.exists():
-                        with open(metadata_file, 'r', encoding='utf-8') as f:
-                            metadata = json.load(f)
+                    # 파일명에서 원본 PDF 파일명 추출
+                    filename = metadata.get("filename", metadata_file.stem.replace("_metadata", "") + ".pdf")
+                    
+                    # 파일 경로로부터 문서 타입 판단
+                    document_type = self._determine_document_type_from_path(metadata_file, filename, metadata)
+                    
+                    # 업로드된 원본 파일 정보
+                    upload_file = Path("uploads") / filename
+                    if upload_file.exists():
+                        stat = upload_file.stat()
+                        upload_date = datetime.fromtimestamp(stat.st_mtime).strftime('%Y-%m-%d %H:%M:%S')
+                        size = stat.st_size
+                    else:
+                        upload_date = "Unknown"
+                        size = 0
                     
                     file_info = {
-                        "filename": file_path.name,
-                        "document_type": metadata.get("document_type", DocumentType.GENERAL.value),
-                        "size": stat.st_size,
-                        "upload_date": datetime.fromtimestamp(stat.st_mtime).strftime('%Y-%m-%d %H:%M:%S'),
-                        "chunk_count": metadata.get("chunks_count", 0)
+                        "filename": filename,
+                        "document_type": document_type,
+                        "size": size,
+                        "upload_date": upload_date,
+                        "chunk_count": len(metadata.get("chunks", []))
                     }
                     files.append(file_info)
+                    logger.info(f"📄 파일 발견: {filename} -> {document_type}")
+                    
                 except Exception as e:
-                    logger.warning(f"파일 정보 조회 오류 ({file_path.name}): {str(e)}")
+                    logger.warning(f"메타데이터 파일 조회 오류 ({metadata_file}): {str(e)}")
                     continue
             
             return files
@@ -483,6 +497,31 @@ class DocumentAgentManager:
         except Exception as e:
             logger.error(f"파일 목록 조회 오류: {str(e)}")
             return []
+    
+    def _determine_document_type_from_path(self, metadata_file: Path, filename: str, metadata: dict) -> str:
+        """파일 경로와 메타데이터로부터 문서 타입 판단"""
+        try:
+            # 파일 경로에서 문서 타입 판단
+            path_str = str(metadata_file)
+            
+            if "/legal/civil_code/" in path_str or "민법" in filename:
+                return DocumentType.LEGAL.value
+            elif "/legal/commercial_code/" in path_str or "상법" in filename:
+                return DocumentType.LEGAL.value
+            elif "/legal/" in path_str:
+                return DocumentType.LEGAL.value
+            elif "/academic/" in path_str:
+                return DocumentType.ACADEMIC.value
+            elif "/business/" in path_str:
+                return DocumentType.BUSINESS.value
+            elif "/technical/" in path_str:
+                return DocumentType.TECHNICAL.value
+            else:
+                return DocumentType.GENERAL.value
+                
+        except Exception as e:
+            logger.warning(f"문서 타입 판단 오류: {str(e)}")
+            return DocumentType.GENERAL.value
     
     async def route_question(self, question: str, target_document: Optional[str] = None, target_type: Optional[str] = None) -> Dict[str, Any]:
         """질문을 적절한 유형별 에이전트로 라우팅"""

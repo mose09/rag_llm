@@ -39,7 +39,7 @@ class Settings:
         self.embedding_model = os.getenv("EMBEDDING_MODEL", "hf.co/Qwen/Qwen3-Embedding-8B-GGUF:Q4_K_M")
         
         # 외부 LLM API 설정
-        self.external_llm_api_key = os.getenv("EXTERNAL_LLM_API_KEY", "AIzaSyCR0AdtjavIqKNlPXhNx4kPruzgHAfmlJs")
+        self.external_llm_api_key = self._validate_required_env("EXTERNAL_LLM_API_KEY", "Google Gemini API 키가 설정되지 않았습니다.")
         self.external_llm_api_url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent"
         self.external_llm_model = "gemini-2.0-flash"
         
@@ -48,8 +48,11 @@ class Settings:
         self.aoai_api_key = os.getenv("AOAI_API_KEY", "")
         self.aoai_api_version = os.getenv("AOAI_API_VERSION", "2024-10-21")
         
-        # Azure OpenAI 설정 디버깅
-        print(f"Azure OpenAI 설정 로드: endpoint={self.aoai_endpoint}, api_key={'설정됨' if self.aoai_api_key else '없음'}, api_version={self.aoai_api_version}")
+        # Azure OpenAI 설정 로깅
+        if self.debug:
+            import logging
+            logger = logging.getLogger(__name__)
+            logger.info(f"Azure OpenAI 설정 로드: endpoint={'설정됨' if self.aoai_endpoint else '없음'}, api_key={'설정됨' if self.aoai_api_key else '없음'}, api_version={self.aoai_api_version}")
         self.aoai_deploy_gpt4o_mini = os.getenv("AOAI_DEPLOY_GPT4O_MINI", "gpt-4o-mini")
         self.aoai_deploy_gpt4o = os.getenv("AOAI_DEPLOY_GPT4O", "gpt-4o")
         self.aoai_deploy_embed_3_large = os.getenv("AOAI_DEPLOY_EMBED_3_LARGE", "text-embedding-3-large")
@@ -88,6 +91,56 @@ class Settings:
         
         # 재시도 딜레이 (초)
         self.retry_delay = 1.0
+    
+    def _validate_required_env(self, env_key: str, error_message: str) -> str:
+        """필수 환경변수 검증"""
+        value = os.getenv(env_key)
+        if not value:
+            if self.is_production():
+                raise ValueError(f"[환경변수 오류] {error_message}")
+            else:
+                import logging
+                logger = logging.getLogger(__name__)
+                logger.warning(f"개발환경에서 {env_key}가 설정되지 않았습니다. 일부 기능이 제한될 수 있습니다.")
+                return ""
+        return value
+    
+    def validate_configuration(self) -> Dict[str, Any]:
+        """설정 검증 및 상태 반환"""
+        validation_result = {
+            "valid": True,
+            "errors": [],
+            "warnings": [],
+            "services_available": {}
+        }
+        
+        # Ollama 서비스 검증
+        if not self.ollama_base_url:
+            validation_result["errors"].append("Ollama 서버 URL이 설정되지 않았습니다.")
+            validation_result["valid"] = False
+        
+        # Azure OpenAI 검증
+        azure_available = bool(self.aoai_endpoint and self.aoai_api_key)
+        validation_result["services_available"]["azure_openai"] = azure_available
+        if not azure_available and self.is_production():
+            validation_result["warnings"].append("Azure OpenAI 설정이 없어 일부 모델을 사용할 수 없습니다.")
+        
+        # 외부 LLM 검증
+        external_llm_available = bool(self.external_llm_api_key)
+        validation_result["services_available"]["external_llm"] = external_llm_available
+        
+        # 디렉터리 권한 확인
+        try:
+            self.upload_dir.mkdir(exist_ok=True)
+            self.vector_index_dir.mkdir(exist_ok=True)
+            test_file = self.upload_dir / ".test"
+            test_file.touch()
+            test_file.unlink()
+        except Exception as e:
+            validation_result["errors"].append(f"디렉터리 권한 오류: {str(e)}")
+            validation_result["valid"] = False
+        
+        return validation_result
     
     def is_development(self) -> bool:
         """개발 환경인지 확인"""

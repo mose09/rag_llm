@@ -1406,14 +1406,30 @@ class FileUploadService:
             # 특정 파일 검색 또는 모든 파일 검색
             if filename:
                 file_stem = Path(filename).stem
-                search_files = [file_stem]
+                # 해당 파일명의 index 파일을 재귀적으로 검색
+                search_files = []
+                for index_file in self.vector_index_dir.rglob(f"{file_stem}_index.faiss"):
+                    search_files.append((file_stem, index_file.parent))
+                if not search_files:
+                    # 폴백: 기존 방식으로 검색
+                    search_files = [file_stem]
             else:
-                search_files = [f.stem for f in self.vector_index_dir.glob("*_index.faiss")]
-                search_files = [f.replace("_index", "") for f in search_files]
+                # 재귀적으로 모든 하위 디렉토리에서 index 파일 검색
+                search_files = []
+                for index_file in self.vector_index_dir.rglob("*_index.faiss"):
+                    file_stem = index_file.stem.replace("_index", "")
+                    search_files.append((file_stem, index_file.parent))
             
-            for file_stem in search_files:
-                index_file = self.vector_index_dir / f"{file_stem}_index.faiss"
-                chunks_file = self.vector_index_dir / f"{file_stem}_chunks.json"
+            for file_info in search_files:
+                if isinstance(file_info, tuple):
+                    file_stem, file_dir = file_info
+                    index_file = file_dir / f"{file_stem}_index.faiss"
+                    chunks_file = file_dir / f"{file_stem}_chunks.json"
+                else:
+                    # 이전 방식과의 호환성 (특정 파일 검색시)
+                    file_stem = file_info
+                    index_file = self.vector_index_dir / f"{file_stem}_index.faiss"
+                    chunks_file = self.vector_index_dir / f"{file_stem}_chunks.json"
                 
                 if not index_file.exists() or not chunks_file.exists():
                     continue

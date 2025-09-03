@@ -1,9 +1,6 @@
-import re
-import json
-import requests
 import asyncio
 from pathlib import Path
-from typing import List, Dict, Any, Optional, Tuple
+from typing import List, Dict, Any, Optional
 import logging
 from datetime import datetime
 
@@ -12,6 +9,13 @@ from .multi_agent_service import MultiAgentQAService
 from .document_agent_manager import DocumentAgentManager
 from .external_llm_service import ExternalLLMService
 from .azure_openai_service import AzureOpenAIService
+from .search_service import SearchService
+from .context_service import ContextService
+from .llm_service import LLMService
+import sys
+import os
+sys.path.append(os.path.dirname(os.path.dirname(__file__)))
+from utils.cache_manager import get_cache_manager, cache_result
 
 logger = logging.getLogger(__name__)
 
@@ -23,44 +27,24 @@ class QAService:
         self._document_agent_manager = None
         self._external_llm_service = None
         self._azure_openai_service = None
-        self.vector_index_dir = Path("vector_index")
+        self._search_service = None
+        self._context_service = None
+        self._llm_service = None
+        
+        self.vector_index_dir = Path(__file__).parent.parent / "vector_index"
         
         # Ollama 설정
         self.ollama_base_url = "http://10.250.141.23:11434"
         self.llm_model = "orieg/gemma3-tools:27b"
         
-        # 재시도 설정
-        self.max_retries = 3
-        self.retry_delay = 1.0
-        
-        # 헬스체크 설정
-        self.health_check_timeout = 10
-        
         # 컨텍스트 길이 제한
         self.max_context_length = 8000
         
-        # 요구사항 패턴
-        self.requirement_patterns = [
-            r'[A-Z]{3}-\d{3}',  # ECR-001, SFR-051, DAR-010 등
-            r'[A-Z]{2,4}-\d{2,4}',  # 다양한 요구사항 형식
-        ]
-        
-        # 조문번호 패턴 (법령 문서용)
-        self.article_patterns = [
-            r'제\s*(\d+)\s*조',  # 제1조, 제 1 조
-            r'조\s*(\d+)',       # 조1
-            r'(\d+)\s*조',       # 1조
-            r'Article\s*(\d+)',  # Article 1
-            r'조문\s*(\d+)',     # 조문1
-            r'제(\d+)조',        # 제1조 (공백 없음)
-        ]
-        
-        # 한글/영문 단어 추출 패턴
-        self.korean_pattern = r'[가-힣]+'
-        self.english_pattern = r'[a-zA-Z]+'
-        
         # 문서별 에이전트 초기화 (지연 초기화)
         self._document_agents_initialized = False
+        
+        # 캐시 매니저
+        self.cache_manager = get_cache_manager()
         
         # 카테고리별 검색 지원
         self.legal_document_types = {
@@ -110,18 +94,32 @@ class QAService:
         if self._azure_openai_service is None:
             self._azure_openai_service = AzureOpenAIService()
         return self._azure_openai_service
-        
-    async def _check_ollama_health(self) -> bool:
-        """Ollama 서버 헬스체크"""
-        try:
-            response = requests.get(
-                f"{self.ollama_base_url}/api/tags",
-                timeout=self.health_check_timeout
+    
+    @property
+    def search_service(self):
+        """지연 초기화된 SearchService"""
+        if self._search_service is None:
+            self._search_service = SearchService(self.vector_index_dir, self.ollama_base_url)
+        return self._search_service
+    
+    @property
+    def context_service(self):
+        """지연 초기화된 ContextService"""
+        if self._context_service is None:
+            self._context_service = ContextService(self.max_context_length)
+        return self._context_service
+    
+    @property
+    def llm_service(self):
+        """지연 초기화된 LLMService"""
+        if self._llm_service is None:
+            self._llm_service = LLMService(
+                self.ollama_base_url,
+                self.llm_model,
+                self.external_llm_service,
+                self.azure_openai_service
             )
-            return response.status_code == 200
-        except Exception as e:
-            logger.warning(f"Ollama 헬스체크 실패: {str(e)}")
-            return False
+        return self._llm_service
         
     async def _initialize_document_agents(self):
         """문서별 에이전트 초기화"""
@@ -132,95 +130,11 @@ class QAService:
                 logger.info("📋 문서별 에이전트 초기화 완료")
             except Exception as e:
                 logger.error(f"❌ 문서별 에이전트 초기화 오류: {str(e)}")
-                # 초기화 실패 시에도 마킹하여 무한 재시도 방지
                 self._document_agents_initialized = True
         
     async def search_by_category(self, question: str, category: str = None, legal_subtype: str = None) -> List[Dict[str, Any]]:
-        """카테고리별 검색"""
-        try:
-            results = []
-            
-            # 카테고리별 폴더 검색
-            if category and legal_subtype:
-                # 법률 문서 세부 분류 검색
-                search_dir = self.vector_index_dir / "legal" / legal_subtype
-                logger.info(f"법률 문서 세부 분류 검색: {legal_subtype}")
-            elif category:
-                # 일반 문서 유형별 검색
-                search_dir = self.vector_index_dir / category
-                logger.info(f"문서 유형별 검색: {category}")
-            else:
-                # 전체 검색
-                search_dir = self.vector_index_dir
-                logger.info("전체 문서 검색")
-            
-            if not search_dir.exists():
-                logger.warning(f"검색 디렉토리가 존재하지 않습니다: {search_dir}")
-                return []
-            
-            # 해당 폴더의 모든 인덱스 파일 검색
-            index_files = list(search_dir.glob("*_index.faiss"))
-            logger.info(f"검색할 인덱스 파일 수: {len(index_files)}")
-            
-            for index_file in index_files:
-                file_stem = index_file.stem.replace("_index", "")
-                chunks_file = search_dir / f"{file_stem}_chunks.json"
-                
-                if not chunks_file.exists():
-                    continue
-                
-                try:
-                    # FAISS 인덱스 로드
-                    index = faiss.read_index(str(index_file))
-                    
-                    # 청크 데이터 로드
-                    with open(chunks_file, 'r', encoding='utf-8') as f:
-                        chunks_data = json.load(f)
-                    
-                    # 쿼리 임베딩 생성
-                    response = requests.post(
-                        f"{self.ollama_base_url}/api/embeddings",
-                        json={
-                            "model": "nomic-embed-text",
-                            "prompt": question
-                        },
-                        timeout=120
-                    )
-                    
-                    if response.status_code == 200:
-                        query_embedding = np.array([response.json()["embedding"]], dtype=np.float32)
-                        
-                        # 유사도 검색
-                        distances, indices = index.search(query_embedding, min(5, len(chunks_data)))
-                        
-                        for i, (distance, idx) in enumerate(zip(distances[0], indices[0])):
-                            if idx < len(chunks_data):
-                                chunk = chunks_data[idx]
-                                results.append({
-                                    "filename": f"{file_stem}.pdf",
-                                    "chunk_id": chunk["metadata"].get("chunk_id", f"chunk_{idx}"),
-                                    "content": chunk["content"],
-                                    "metadata": chunk["metadata"],
-                                    "similarity_score": float(1 / (1 + distance)),
-                                    "search_type": "category_similarity",
-                                    "category": category,
-                                    "legal_subtype": legal_subtype,
-                                    "law_name": chunk["metadata"].get("law_name", "")  # 법률명 추가
-                                })
-                
-                except Exception as e:
-                    logger.error(f"인덱스 파일 {index_file} 검색 오류: {str(e)}")
-                    continue
-            
-            # 유사도 기준으로 정렬
-            results.sort(key=lambda x: x["similarity_score"], reverse=True)
-            
-            logger.info(f"카테고리별 검색 완료: {len(results)}개 결과")
-            return results[:10]
-            
-        except Exception as e:
-            logger.error(f"카테고리별 검색 오류: {str(e)}")
-            return []
+        """카테고리별 검색 (위임)"""
+        return await self.search_service.search_by_category(question, category, legal_subtype)
     
     async def process_question(self, question: str, model_id: str = "local_ollama") -> Dict[str, Any]:
         """질의응답 처리 (모델 선택 가능)"""
@@ -228,33 +142,35 @@ class QAService:
             logger.info(f"질의응답 처리 시작: {question[:50]}... (모델: {model_id})")
             
             # 1. 조문번호 검색 (메타데이터 우선) - 법령 문서용
-            article_results = await self._search_by_article_number(question)
+            article_results = await self.search_service.search_by_article_number(question)
             
             # 2. 요구사항 ID 직접 검색
-            requirement_results = await self._search_by_requirement_id(question)
+            requirement_results = await self.search_service.search_by_requirement_id(question)
             
             # 3. 키워드 기반 필터링
-            keywords = self._extract_keywords(question)
-            keyword_results = await self._search_by_keywords(keywords) if keywords else []
+            keywords = self.search_service.extract_keywords(question)
+            keyword_results = await self.search_service.search_by_keywords(keywords) if keywords else []
             
             # 4. 유사도 기반 검색
             similarity_results = await self.file_upload_service.search_similar_chunks(question, top_k=10)
             
             # 5. 결과 결합 및 중복 제거 (조문번호 검색 결과 우선)
-            all_results = self._combine_and_deduplicate_results(
+            all_results = self.search_service.combine_and_deduplicate_results(
                 article_results, requirement_results, keyword_results, similarity_results
             )
             
-            # 5. 컨텍스트 구성
-            context = self._build_context(all_results)
+            # 6. 컨텍스트 구성 (법령 질문의 경우 특화 컨텍스트 적용)
+            context = self.context_service.build_curated_context(question, all_results)
+            if not context:
+                context = self.context_service.build_context(all_results)
             
-            # 6. LLM 질의응답 (선택된 모델 사용)
-            answer = await self._query_llm(question, context, model_id)
+            # 7. LLM 질의응답 (선택된 모델 사용)
+            answer = await self.llm_service.generate_response(question, context, model_id)
             
-            # 7. 소스 문서 정리
-            source_documents = self._prepare_source_documents(all_results)
+            # 8. 소스 문서 정리
+            source_documents = self.context_service.prepare_source_documents(all_results)
             
-            # 8. 청크 ID 추출
+            # 9. 청크 ID 추출
             chunk_ids = [result.get("chunk_id", "") for result in all_results[:5]]
             
             result = {
@@ -327,604 +243,6 @@ class QAService:
                     "metadata": {}
                 }
             }
-    
-    async def _search_by_requirement_id(self, question: str) -> List[Dict[str, Any]]:
-        """요구사항 ID 직접 검색"""
-        results = []
-        
-        try:
-            # 질문에서 요구사항 ID 추출
-            requirement_ids = []
-            for pattern in self.requirement_patterns:
-                matches = re.findall(pattern, question)
-                requirement_ids.extend(matches)
-            
-            if not requirement_ids:
-                return results
-            
-            # 각 요구사항 ID에 대해 검색
-            for req_id in requirement_ids:
-                # 메타데이터 파일들에서 검색
-                for metadata_file in self.vector_index_dir.glob("*_metadata.json"):
-                    try:
-                        with open(metadata_file, 'r', encoding='utf-8') as f:
-                            metadata = json.load(f)
-                        
-                        for chunk in metadata.get("chunks", []):
-                            if chunk.get("metadata", {}).get("requirement_id") == req_id:
-                                results.append({
-                                    "filename": metadata["filename"],
-                                    "chunk_id": chunk["chunk_id"],
-                                    "content": chunk["content"],
-                                    "metadata": chunk["metadata"],
-                                    "search_type": "requirement_id",
-                                    "requirement_id": req_id,
-                                    "similarity_score": 1.0  # 완전 일치
-                                })
-                    
-                    except Exception as e:
-                        logger.error(f"요구사항 ID 검색 오류 {metadata_file}: {str(e)}")
-                        continue
-            
-            logger.info(f"요구사항 ID 검색 완료: {len(results)}개 결과")
-            return results
-            
-        except Exception as e:
-            logger.error(f"요구사항 ID 검색 오류: {str(e)}")
-            return []
-
-    def _normalize_article_number(self, value: str) -> str:
-        # 조문번호 정규화 - 공백 제거 및 기본 형태로 변환
-        value = str(value).strip()
-        # "제 1 조" -> "제1조" 형태로 정규화
-        value = re.sub(r'제\s+(\d+)\s+조', r'제\1조', value)
-        return value
-        
-    async def _search_by_article_number(self, question: str) -> List[Dict[str, Any]]:
-        try:
-            results = []
-            # 질문에서 조문번호 추출
-            extracted_articles = []
-            logger.info(f"질문에서 조문번호 추출 시작: '{question}'")
-            
-            # 전체 매치를 찾아서 원본 형태로 추출
-            for pattern in self.article_patterns:
-                matches = re.finditer(pattern, question, re.IGNORECASE)
-                for match in matches:
-                    # 전체 매치된 문자열을 사용 (예: "제1조")
-                    full_match = match.group(0)
-                    extracted_articles.append(full_match)
-                    logger.info(f"추출된 조문번호: {full_match}")
-
-            if not extracted_articles:
-                logger.info("조문번호가 질문에서 발견되지 않음")
-                return []
-
-            logger.info(f"최종 추출된 조문번호: {extracted_articles}")
-
-            # 질문에서 법률명 추출
-            law_name_patterns = [
-                r'([가-힣]+법)(?=\(법률\))',  # 민법(법률), 상법(법률) 등
-                r'([가-힣]+법)',  # 민법, 상법, 형법 등
-            ]
-            
-            extracted_law_name = None
-            for pattern in law_name_patterns:
-                match = re.search(pattern, question)
-                if match:
-                    extracted_law_name = match.group(1)
-                    logger.info(f"질문에서 법률명 추출: {extracted_law_name}")
-                    break
-
-            # 메타데이터 파일들에서 조문번호 검색 (카테고리별 폴더 포함)
-            metadata_files = []
-            # 루트 폴더 검색
-            metadata_files.extend(list(self.vector_index_dir.glob("*_metadata.json")))
-            # 카테고리별 폴더 검색
-            for category_dir in self.vector_index_dir.iterdir():
-                if category_dir.is_dir():
-                    metadata_files.extend(list(category_dir.glob("*_metadata.json")))
-                    # 하위 폴더도 검색 (legal/civil_code 등)
-                    for sub_dir in category_dir.iterdir():
-                        if sub_dir.is_dir():
-                            metadata_files.extend(list(sub_dir.glob("*_metadata.json")))
-            
-            logger.info(f"검색할 메타데이터 파일 수: {len(metadata_files)}")
-            
-            for metadata_file in metadata_files:
-                try:
-                    with open(metadata_file, 'r', encoding='utf-8') as f:
-                        metadata = json.load(f)
-
-                    for chunk in metadata.get("chunks", []):
-                        meta = chunk.get("metadata", {})
-                        chunk_law_name = meta.get("law_name", "")
-                        
-                        # 법률명 필터링 (법률명이 지정된 경우)
-                        if extracted_law_name and chunk_law_name:
-                            if extracted_law_name != chunk_law_name:
-                                logger.info(f"법률명 불일치: 질문={extracted_law_name}, 청크={chunk_law_name}")
-                                continue
-                        
-                        # 모든 조문번호 후보 key를 한꺼번에 체크
-                        for article_num in extracted_articles:
-                            matched = False
-                            # 후보 key 리스트
-                            for k in ["article_number", "조문번호"]:
-                                meta_val = meta.get(k, "")
-                                # 정확한 문자열 매칭
-                                if article_num == meta_val:
-                                    logger.info(f"조문번호 정확 매칭 성공: {article_num} -> {meta_val} (파일: {metadata['filename']}, 청크: {chunk['chunk_id']}, 법률명: {chunk_law_name})")
-                                    results.append({
-                                        "filename": metadata["filename"],
-                                        "chunk_id": chunk["chunk_id"],
-                                        "content": chunk["content"],
-                                        "metadata": chunk["metadata"],
-                                        "search_type": "article_metadata",
-                                        "article_number": article_num,
-                                        "similarity_score": 1.0,
-                                        "match_source": f"metadata_{k}",
-                                        "law_name": chunk_law_name
-                                    })
-                                    matched = True
-                                    break  # 한 번만 넣기
-                            if matched:
-                                break  # 한 chunk에서 여러 번 안넣음
-
-                        # 내용에서 검색 (fallback)
-                        if not matched:
-                            chunk_content = chunk.get("content", "")
-                            for article_num in extracted_articles:
-                                # 정확한 조문번호 매칭을 위해 단어 경계 사용
-                                article_patterns_in_content = [
-                                    rf'\b{re.escape(article_num)}\b',
-                                    rf'\b제\s*{re.escape(article_num.replace("제", "").replace("조", ""))}\s*조\b',
-                                ]
-                                for content_pattern in article_patterns_in_content:
-                                    if re.search(content_pattern, chunk_content, re.IGNORECASE):
-                                        logger.info(f"조문번호 내용 매칭 성공: {article_num} -> {chunk_content[:50]}... (파일: {metadata['filename']}, 청크: {chunk['chunk_id']})")
-                                        results.append({
-                                            "filename": metadata["filename"],
-                                            "chunk_id": chunk["chunk_id"],
-                                            "content": chunk["content"],
-                                            "metadata": chunk["metadata"],
-                                            "search_type": "article_content",
-                                            "article_number": article_num,
-                                            "similarity_score": 0.9,
-                                            "match_source": "content",
-                                            "law_name": meta.get("law_name", "")  # 법률명 추가
-                                        })
-                                        break
-                                else:
-                                    continue
-                                break
-
-                except Exception as e:
-                    logger.warning(f"파일 {metadata_file} 조문번호 검색 중 오류: {str(e)}")
-                    continue
-
-            # 중복 제거 및 정렬
-            unique_results = []
-            seen_chunks = set()
-            for result in results:
-                chunk_key = f"{result['filename']}_{result['chunk_id']}"
-                if chunk_key not in seen_chunks:
-                    unique_results.append(result)
-                    seen_chunks.add(chunk_key)
-
-            # 메타데이터 매칭을 우선 정렬
-            unique_results.sort(key=lambda x: (
-                x.get("match_source", "").startswith("metadata"),
-                x.get("similarity_score", 0)
-            ), reverse=True)
-
-            # 법률명 필터링으로 결과가 없으면 fallback으로 조문번호만 검색
-            if not unique_results and extracted_law_name:
-                logger.info(f"법률명 필터링으로 결과 없음, fallback으로 조문번호만 검색: {extracted_articles}")
-                fallback_results = []
-                
-                for metadata_file in metadata_files:
-                    try:
-                        with open(metadata_file, 'r', encoding='utf-8') as f:
-                            metadata = json.load(f)
-
-                        for chunk in metadata.get("chunks", []):
-                            meta = chunk.get("metadata", {})
-                            
-                            for article_num in extracted_articles:
-                                for k in ["article_number", "조문번호"]:
-                                    meta_val = meta.get(k, "")
-                                    if article_num == meta_val:
-                                        logger.info(f"Fallback 조문번호 매칭: {article_num} -> {meta_val} (파일: {metadata['filename']})")
-                                        fallback_results.append({
-                                            "filename": metadata["filename"],
-                                            "chunk_id": chunk["chunk_id"],
-                                            "content": chunk["content"],
-                                            "metadata": chunk["metadata"],
-                                            "search_type": "article_fallback",
-                                            "article_number": article_num,
-                                            "similarity_score": 0.8,
-                                            "match_source": f"fallback_{k}",
-                                            "law_name": meta.get("law_name", "")
-                                        })
-                                        break
-                                else:
-                                    continue
-                                break
-                    except Exception as e:
-                        logger.warning(f"Fallback 검색 중 오류: {str(e)}")
-                        continue
-                
-                # Fallback 결과 중복 제거
-                seen_fallback = set()
-                for result in fallback_results:
-                    chunk_key = f"{result['filename']}_{result['chunk_id']}"
-                    if chunk_key not in seen_fallback:
-                        unique_results.append(result)
-                        seen_fallback.add(chunk_key)
-
-            logger.info(f"조문번호 검색 완료: {len(unique_results)}개 결과")
-            return unique_results[:10]
-
-        except Exception as e:
-            logger.error(f"조문번호 검색 오류: {str(e)}")
-            return []
-
-    
-    def _extract_keywords(self, text: str) -> List[str]:
-        """키워드 추출 (한글, 영문 단어)"""
-        keywords = []
-        
-        try:
-            # 한글 단어 추출
-            korean_words = re.findall(self.korean_pattern, text)
-            korean_keywords = [word for word in korean_words if len(word) > 1]
-            
-            # 영문 단어 추출
-            english_words = re.findall(self.english_pattern, text)
-            english_keywords = [word for word in english_words if len(word) > 2]
-            
-            # 키워드 결합
-            keywords = korean_keywords + english_keywords
-            
-            # 중복 제거 및 정렬
-            keywords = list(set(keywords))
-            keywords.sort(key=len, reverse=True)  # 긴 키워드 우선
-            
-            logger.info(f"키워드 추출: {keywords[:5]}...")
-            return keywords[:10]  # 상위 10개 키워드만 사용
-            
-        except Exception as e:
-            logger.error(f"키워드 추출 오류: {str(e)}")
-            return []
-    
-    async def _search_by_keywords(self, keywords: List[str]) -> List[Dict[str, Any]]:
-        """키워드 기반 검색"""
-        results = []
-        
-        try:
-            # 각 키워드에 대해 검색
-            for keyword in keywords:
-                # 메타데이터 파일들에서 검색
-                for metadata_file in self.vector_index_dir.glob("*_metadata.json"):
-                    try:
-                        with open(metadata_file, 'r', encoding='utf-8') as f:
-                            metadata = json.load(f)
-                        
-                        for chunk in metadata.get("chunks", []):
-                            content = chunk.get("content", "").lower()
-                            if keyword.lower() in content:
-                                # 키워드 등장 횟수 계산
-                                keyword_count = content.count(keyword.lower())
-                                
-                                results.append({
-                                    "filename": metadata["filename"],
-                                    "chunk_id": chunk["chunk_id"],
-                                    "content": chunk["content"],
-                                    "metadata": chunk["metadata"],
-                                    "search_type": "keyword",
-                                    "matched_keyword": keyword,
-                                    "keyword_count": keyword_count,
-                                    "similarity_score": min(0.8, 0.1 * keyword_count)  # 키워드 빈도 기반 점수
-                                })
-                    
-                    except Exception as e:
-                        logger.error(f"키워드 검색 오류 {metadata_file}: {str(e)}")
-                        continue
-            
-            # 점수 기준으로 정렬
-            results.sort(key=lambda x: x["similarity_score"], reverse=True)
-            
-            logger.info(f"키워드 검색 완료: {len(results)}개 결과")
-            return results[:20]  # 상위 20개 결과만 반환
-            
-        except Exception as e:
-            logger.error(f"키워드 검색 오류: {str(e)}")
-            return []
-    
-    def _combine_and_deduplicate_results(self, *result_lists: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """결과 결합 및 중복 제거 (조문번호 검색 결과 우선)"""
-        all_results = []
-        seen_chunks = set()
-        
-        try:
-            # 모든 결과를 결합
-            for result_list in result_lists:
-                for result in result_list:
-                    chunk_id = result.get("chunk_id", "")
-                    if chunk_id and chunk_id not in seen_chunks:
-                        all_results.append(result)
-                        seen_chunks.add(chunk_id)
-            
-            # 검색 우선순위에 따른 정렬
-            def get_search_priority(result):
-                search_type = result.get("search_type", "")
-                match_source = result.get("match_source", "")
-                
-                # 우선순위: 조문번호 메타데이터 > 조문번호 내용 > 요구사항 ID > 키워드 > 유사도
-                if search_type == "article_metadata" and match_source == "metadata":
-                    return 5
-                elif search_type == "article_content" and match_source == "content":
-                    return 4
-                elif search_type == "requirement_id":
-                    return 3
-                elif search_type == "keyword":
-                    return 2
-                else:  # similarity_search
-                    return 1
-            
-            # 우선순위와 유사도 점수로 정렬
-            all_results.sort(key=lambda x: (
-                get_search_priority(x),
-                x.get("similarity_score", 0)
-            ), reverse=True)
-            
-            logger.info(f"결과 결합 완료: {len(all_results)}개 고유 결과 (조문번호 우선)")
-            return all_results[:15]  # 상위 15개 결과만 사용
-            
-        except Exception as e:
-            logger.error(f"결과 결합 오류: {str(e)}")
-            return []
-    
-    def _build_context(self, results: List[Dict[str, Any]]) -> str:
-        """컨텍스트 구성 (조문번호 검색 결과 강조)"""
-        context_parts = []
-        current_length = 0
-        
-        try:
-            for i, result in enumerate(results):
-                content = result.get("content", "")
-                chunk_id = result.get("chunk_id", f"chunk_{i}")
-                search_type = result.get("search_type", "")
-                article_number = result.get("article_number", "")
-                requirement_id = result.get("requirement_id", "")
-                match_source = result.get("match_source", "")
-                
-                # 검색 타입에 따른 헤더 구성
-                if search_type == "article_metadata":
-                    chunk_header = f"\n[조문 {article_number} - 메타데이터 매칭: {chunk_id}]\n"
-                elif search_type == "article_content":
-                    chunk_header = f"\n[조문 {article_number} - 내용 매칭: {chunk_id}]\n"
-                elif search_type == "requirement_id":
-                    chunk_header = f"\n[요구사항 {requirement_id}: {chunk_id}]\n"
-                elif search_type == "keyword":
-                    matched_keyword = result.get("matched_keyword", "")
-                    chunk_header = f"\n[키워드 '{matched_keyword}': {chunk_id}]\n"
-                else:
-                    chunk_header = f"\n[유사도 검색: {chunk_id}]\n"
-                
-                chunk_content = f"{content}\n"
-                
-                # 길이 확인
-                additional_length = len(chunk_header) + len(chunk_content)
-                if current_length + additional_length > self.max_context_length:
-                    break
-                
-                context_parts.append(chunk_header)
-                context_parts.append(chunk_content)
-                current_length += additional_length
-            
-            context = "".join(context_parts)
-            logger.info(f"컨텍스트 구성 완료: {len(context)}자 (조문번호 검색 결과 포함)")
-            return context
-            
-        except Exception as e:
-            logger.error(f"컨텍스트 구성 오류: {str(e)}")
-            return ""
-    
-    async def _query_llm(self, question: str, context: str, model_id: str = "local_ollama") -> str:
-        """LLM 질의응답 (모델 선택 가능)"""
-        prompt = f"""다음 문서들을 참고하여 질문에 답변해주세요.
-
-문서 내용:
-{context}
-
-질문: {question}
-
-답변 지침:
-1. 제공된 문서를 바탕으로 정확하고 구체적인 답변을 제공하세요.
-2. 문서에서 직접 인용할 수 있는 내용이 있다면 인용하세요.
-3. 문서에 없는 내용은 추측하지 마세요.
-4. 한국어로 답변하세요.
-5. 답변에 사용한 청크 번호를 명시하세요.
-6. **답변을 마크다운(Markdown) 형식으로 작성하세요.**
-
-마크다운 형식 지침:
-- 제목은 # (H1), ## (H2), ### (H3) 사용
-- 강조할 내용은 **굵게** 표시
-- 목록은 - 또는 1. 사용
-- 인용구는 > 사용
-- 코드나 기술용어는 `코드` 형식 사용
-- 표가 필요한 경우 | 테이블 | 형식 | 사용 |
-- 줄바꿈은 2개 공백 + 엔터 또는 빈 줄로 구분
-
-답변:"""
-
-        # Azure OpenAI 모델 선택
-        if model_id.startswith("azure_"):
-            if self.azure_openai_service.is_available():
-                logger.info(f"Azure OpenAI LLM 사용: {model_id}")
-                try:
-                    # 모델 ID에 따라 실제 모델명 결정
-                    if model_id == "azure_gpt4o":
-                        model_name = "gpt-4o"
-                    elif model_id == "azure_gpt4o_mini":
-                        model_name = "gpt-4o-mini"
-                    else:
-                        model_name = "gpt-4o"  # 기본값
-                    
-                    response = self.azure_openai_service.create_completion(prompt, model_name)
-                    return response
-                except Exception as e:
-                    logger.error(f"Azure OpenAI LLM 오류: {str(e)}")
-                    logger.warning("Azure OpenAI를 사용할 수 없어 로컬 Ollama로 폴백")
-                    model_id = "local_ollama"
-            else:
-                logger.warning("Azure OpenAI 서비스를 사용할 수 없어 로컬 Ollama로 폴백")
-                model_id = "local_ollama"
-        
-        # 외부 LLM 모델 선택
-        elif model_id == "external_gemini":
-            if self.external_llm_service.is_available():
-                logger.info("외부 Gemini LLM 사용")
-                return await self.external_llm_service.generate_response(prompt)
-            else:
-                logger.warning("외부 LLM 서비스를 사용할 수 없어 로컬 Ollama로 폴백")
-                model_id = "local_ollama"
-        
-        # 로컬 Ollama 모델 사용
-        if model_id == "local_ollama":
-            # 서버 헬스체크
-            if not await self._check_ollama_health():
-                logger.error("Ollama 서버가 응답하지 않습니다.")
-                return "죄송합니다. 현재 AI 서버가 응답하지 않습니다. 잠시 후 다시 시도해주세요."
-                
-            for attempt in range(self.max_retries):
-                try:
-                    response = requests.post(
-                        f"{self.ollama_base_url}/api/generate",
-                        json={
-                            "model": self.llm_model,
-                            "prompt": prompt,
-                            "stream": False,
-                            "options": {
-                                "temperature": 0.7,
-                                "top_p": 0.9,
-                                "max_tokens": 1000
-                            }
-                        },
-                        timeout=180  # 3분 타임아웃
-                    )
-                    
-                    if response.status_code == 200:
-                        result = response.json()
-                        answer = result.get("response", "").strip()
-                        
-                        if answer:
-                            logger.info(f"로컬 LLM 응답 성공 (시도 {attempt + 1})")
-                            return answer
-                        else:
-                            logger.warning(f"로컬 LLM 응답이 비어있음 (시도 {attempt + 1})")
-                    
-                    else:
-                        logger.error(f"로컬 LLM API 오류 (시도 {attempt + 1}): {response.status_code}")
-                    
-                except requests.exceptions.Timeout:
-                    logger.error(f"로컬 LLM API 타임아웃 (시도 {attempt + 1})")
-                except Exception as e:
-                    logger.error(f"로컬 LLM 질의 오류 (시도 {attempt + 1}): {str(e)}")
-                
-                # 재시도 전 대기
-                if attempt < self.max_retries - 1:
-                    await asyncio.sleep(self.retry_delay * (attempt + 1))
-        
-        # 모든 시도 실패
-        return "죄송합니다. 현재 AI 모델에 연결할 수 없습니다. 나중에 다시 시도해주세요."
-    
-    def _prepare_source_documents(self, results: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """소스 문서 정리 (조문번호 검색 결과 강조)"""
-        source_documents = []
-        
-        try:
-            for result in results[:5]:  # 상위 5개 결과만 포함
-                search_type = result.get("search_type", "similarity")
-                article_number = result.get("article_number", "")
-                requirement_id = result.get("requirement_id", "")
-                match_source = result.get("match_source", "")
-                
-                # 검색 타입에 따른 설명 추가
-                search_description = ""
-                if search_type == "article_metadata":
-                    search_description = f"조문 {article_number} (메타데이터 매칭)"
-                elif search_type == "article_content":
-                    search_description = f"조문 {article_number} (내용 매칭)"
-                elif search_type == "requirement_id":
-                    search_description = f"요구사항 {requirement_id}"
-                elif search_type == "keyword":
-                    matched_keyword = result.get("matched_keyword", "")
-                    search_description = f"키워드 '{matched_keyword}'"
-                else:
-                    search_description = "유사도 검색"
-                
-                doc = {
-                    "filename": result.get("filename", ""),
-                    "chunk_id": result.get("chunk_id", ""),
-                    "content": result.get("content", "")[:300] + "..." if len(result.get("content", "")) > 300 else result.get("content", ""),
-                    "metadata": result.get("metadata", {}),
-                    "similarity_score": result.get("similarity_score", 0),
-                    "search_type": search_type,
-                    "search_description": search_description,
-                    "article_number": article_number,
-                    "requirement_id": requirement_id,
-                    "match_source": match_source
-                }
-                
-                # 이미지 청크인 경우 base64 데이터 포함
-                if result.get("metadata", {}).get("chunk_type") == "image":
-                    doc["base64_data"] = result.get("metadata", {}).get("base64_data", "")
-                    doc["image_type"] = result.get("metadata", {}).get("image_type", "")
-                
-                source_documents.append(doc)
-            
-            return source_documents
-            
-        except Exception as e:
-            logger.error(f"소스 문서 정리 오류: {str(e)}")
-            return []
-    
-    def get_qa_statistics(self) -> Dict[str, Any]:
-        """질의응답 통계 조회"""
-        try:
-            # 실제 구현에서는 DB나 로그에서 통계를 가져올 수 있음
-            stats = {
-                "total_questions": 0,
-                "successful_answers": 0,
-                "average_response_time": 0,
-                "most_common_keywords": [],
-                "llm_server_status": "unknown"
-            }
-            
-            # LLM 서버 상태 확인
-            try:
-                response = requests.get(f"{self.ollama_base_url}/api/tags", timeout=5)
-                if response.status_code == 200:
-                    stats["llm_server_status"] = "online"
-                else:
-                    stats["llm_server_status"] = "offline"
-            except:
-                stats["llm_server_status"] = "offline"
-            
-            return stats
-            
-        except Exception as e:
-            logger.error(f"질의응답 통계 조회 오류: {str(e)}")
-            return {
-                "total_questions": 0,
-                "successful_answers": 0,
-                "average_response_time": 0,
-                "most_common_keywords": [],
-                "llm_server_status": "unknown"
-            } 
     
     async def process_question_document_agent(self, question: str, target_document: Optional[str] = None) -> Dict[str, Any]:
         """문서별 에이전트 질의응답 처리"""
@@ -1213,3 +531,38 @@ class QAService:
         except Exception as e:
             logger.error(f"❌ 통합 신뢰도 계산 오류: {str(e)}")
             return 0.0
+
+    def get_qa_statistics(self) -> Dict[str, Any]:
+        """질의응답 통계 조회"""
+        try:
+            # 실제 구현에서는 DB나 로그에서 통계를 가져올 수 있음
+            stats = {
+                "total_questions": 0,
+                "successful_answers": 0,
+                "average_response_time": 0,
+                "most_common_keywords": [],
+                "llm_server_status": "unknown"
+            }
+            
+            # LLM 서버 상태 확인
+            try:
+                import requests
+                response = requests.get(f"{self.ollama_base_url}/api/tags", timeout=5)
+                if response.status_code == 200:
+                    stats["llm_server_status"] = "online"
+                else:
+                    stats["llm_server_status"] = "offline"
+            except:
+                stats["llm_server_status"] = "offline"
+            
+            return stats
+            
+        except Exception as e:
+            logger.error(f"질의응답 통계 조회 오류: {str(e)}")
+            return {
+                "total_questions": 0,
+                "successful_answers": 0,
+                "average_response_time": 0,
+                "most_common_keywords": [],
+                "llm_server_status": "unknown"
+            } 

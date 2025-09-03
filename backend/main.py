@@ -639,12 +639,13 @@ async def get_files():
         for file_path in UPLOAD_DIR.glob("*.pdf"):
             stat = file_path.stat()
             
-            # 메타데이터 파일에서 청크 수 및 문서 유형 조회
-            metadata_file = VECTOR_INDEX_DIR / f"{file_path.stem}_metadata.json"
+            # 카테고리 하위 폴더까지 재귀적으로 메타데이터 파일 검색
+            metadata_matches = list(VECTOR_INDEX_DIR.rglob(f"{file_path.stem}_metadata.json"))
             chunks_count = 0
             document_type = "general"  # 기본값
             
-            if metadata_file.exists():
+            if metadata_matches:
+                metadata_file = metadata_matches[0]
                 with open(metadata_file, 'r', encoding='utf-8') as f:
                     metadata = json.load(f)
                     chunks_count = len(metadata.get('chunks', []))
@@ -670,11 +671,11 @@ async def get_file_chunks(filename: str = Query(...)):
     """특정 파일의 청크 리스트 반환 (메타데이터 포함)"""
     try:
         file_stem = Path(filename).stem
-        metadata_file = VECTOR_INDEX_DIR / f"{file_stem}_metadata.json"
-        
-        if not metadata_file.exists():
+        # 카테고리 하위 폴더까지 재귀적으로 메타데이터 파일 검색
+        metadata_matches = list(VECTOR_INDEX_DIR.rglob(f"{file_stem}_metadata.json"))
+        if not metadata_matches:
             raise HTTPException(status_code=404, detail="파일 메타데이터를 찾을 수 없습니다.")
-        
+        metadata_file = metadata_matches[0]
         with open(metadata_file, 'r', encoding='utf-8') as f:
             metadata = json.load(f)
         
